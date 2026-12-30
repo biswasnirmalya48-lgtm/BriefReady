@@ -1,0 +1,173 @@
+@import "tailwindcss";
+
+@theme {
+  --font-poster: "Anton", Impact, system-ui, sans-serif;
+  --font-serif: "Fraunces", Georgia, serif;
+  --font-sans: "DM Sans", system-ui, -apple-system, sans-serif;
+  --font-mono: "IBM Plex Mono", ui-monospace, SFMono-Regular, monospace;
+
+  /* Exact retro-modern poster palette inspired by user reference */
+  --color-cream: #F9EFC8;
+  --color-cream-card: #FFF9E6;
+  --color-cream-deep: #EFE1AD;
+  --color-poster-red: #D82B1E;
+  --color-poster-red-dark: #B22116;
+  --color-cobalt: #173EA5;
+  --color-cobalt-dark: #102C7A;
+  --color-espresso: #1C1612;
+  --color-espresso-muted: #52463C;
+  --color-espresso-faint: #786A5D;
+  --color-ink-line: #1C1612;
+}
+
+@layer base {
+  html {
+    background-color: var(--color-cream);
+    color: var(--color-espresso);
+    font-family: var(--font-sans);
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+    text-rendering: optimizeLegibility;
+    scroll-behavior: smooth;
+  }
+
+  body {
+    margin: 0;
+    min-height: 100vh;
+    background-color: var(--color-cream);
+    color: var(--color-espresso);
+    overflow-x: hidden;
+    background-image:
+      radial-gradient(rgba(28, 22, 18, 0.032) 1px, transparent 0),
+      radial-gradient(rgba(216, 43, 30, 0.022) 1px, transparent 0);
+    background-size: 24px 24px, 37px 37px;
+    background-position: 0 0, 12px 15px;
+  }
+
+  button, a, input, textarea, select {
+    &:focus-visible {
+      outline: 2px solid var(--color-cobalt);
+      outline-offset: 2px;
+    }
+  }
+}
+
+/* Tactile crisp poster drop shadow */
+.poster-shadow {
+  box-shadow: 0 10px 0 rgba(28, 22, 18, 0.14);
+}
+
+.poster-shadow-cobalt {
+  box-shadow: 0 6px 0 rgba(16, 44, 122, 0.25);
+}
+
+.poster-shadow-red {
+  box-shadow: 0 8px 0 rgba(178, 33, 22, 0.35);
+}
+
+.poster-card-shadow {
+  box-shadow: 0 4px 0 rgba(28, 22, 18, 0.09);
+}
+
+/* Perforated ticket card side notches */
+.ticket-notch-left,
+.ticket-notch-right {
+  position: relative;
+}
+
+.ticket-notch-left::before,
+.ticket-notch-right::after {
+  content: "";
+  position: absolute;
+  bottom: -9px;
+  width: 18px;
+  height: 18px;
+  border-radius: 9999px;
+  background-color: var(--notch-bg, #D82B1E);
+  z-index: 2;
+  pointer-events: none;
+}
+
+.ticket-notch-left::before {
+  left: -9px;
+}
+
+.ticket-notch-right::after {
+  right: -9px;
+}
+
+/* Highlighted evidence inside the source request */
+.brief-highlight-unclear {
+  background-color: #173EA5;
+  color: #FFF9E6;
+  border-radius: 4px;
+  padding: 2px 5px;
+  box-decoration-break: clone;
+  -webkit-box-decoration-break: clone;
+  transition: background-color 180ms cubic-bezier(0.16, 1, 0.3, 1), color 180ms cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+.brief-highlight-confirmed {
+  background-color: #D82B1E;
+  color: #FFF9E6;
+  border-radius: 4px;
+  padding: 2px 5px;
+  box-decoration-break: clone;
+  -webkit-box-decoration-break: clone;
+  transition: background-color 180ms cubic-bezier(0.16, 1, 0.3, 1), color 180ms cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+/* Infinite smooth marquee ticker */
+@keyframes poster-marquee {
+  0% {
+    transform: translate3d(0, 0, 0);
+  }
+  100% {
+    transform: translate3d(-50%, 0, 0);
+  }
+}
+
+.animate-poster-marquee {
+  display: flex;
+  width: max-content;
+  animation: poster-marquee 26s linear infinite;
+}
+
+.animate-poster-marquee:hover {
+  animation-play-state: paused;
+}
+
+/* Slow circular seal rotation */
+@keyframes seal-spin {
+  from {
+    transform: rotate(0deg);
+  }
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+.animate-seal-spin {
+  animation: seal-spin 18s linear infinite;
+}
+
+/* Subtle paper grain overlay */
+.paper-grain {
+  background-image: radial-gradient(rgba(28, 22, 18, 0.045) 0.75px, transparent 0.75px);
+  background-size: 14px 14px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  html {
+    scroll-behavior: auto;
+  }
+  .animate-poster-marquee,
+  .animate-seal-spin {
+    animation: none !important;
+  }
+  *, *::before, *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+  }
+}
