@@ -119,9 +119,53 @@ export interface EvidenceMatch {
 }
 
 /**
+ * Collapses runs of whitespace to single spaces while recording the original
+ * start and end character offsets for each normalized character.
+ */
+function normalizeWithOffsets(input: string): {
+  text: string;
+  starts: number[];
+  ends: number[];
+} {
+  let text = '';
+  const starts: number[] = [];
+  const ends: number[] = [];
+  let inWhitespace = false;
+
+  for (let i = 0; i < input.length; i++) {
+    const ch = input[i];
+    const isWs = ch.trim() === '';
+    if (isWs) {
+      if (text.length > 0 && !inWhitespace) {
+        text += ' ';
+        starts.push(i);
+        ends.push(i + 1);
+      } else if (inWhitespace && ends.length > 0) {
+        ends[ends.length - 1] = i + 1;
+      }
+      inWhitespace = true;
+    } else {
+      text += ch.toLowerCase();
+      starts.push(i);
+      ends.push(i + 1);
+      inWhitespace = false;
+    }
+  }
+
+  if (text.endsWith(' ')) {
+    text = text.slice(0, -1);
+    starts.pop();
+    ends.pop();
+  }
+
+  return { text, starts, ends };
+}
+
+/**
  * Verifies whether an evidence quote actually appears in the pasted source text.
- * Matches directly first (case-insensitive), then falls back to whitespace-flexible matching
- * so line breaks or double spaces don't cause false negatives.
+ * Matches directly first (case-insensitive), then falls back to linear-time
+ * whitespace-flexible matching so line breaks or double spaces don't cause false
+ * negatives without constructing dynamic regular expressions.
  */
 export function verifyEvidenceQuote(sourceText: string, evidence: string | null): EvidenceMatch {
   if (!evidence || !evidence.trim() || !sourceText.trim()) {
@@ -143,23 +187,22 @@ export function verifyEvidenceQuote(sourceText: string, evidence: string | null)
     };
   }
 
-  // Whitespace-normalized fallback using regex escaping
-  const escaped = cleanEvidence
-    .split(/\s+/)
-    .map((part) => part.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'))
-    .join('\\s+');
-  try {
-    const match = new RegExp(escaped, 'i').exec(sourceText);
-    if (match && typeof match.index === 'number') {
-      return {
-        verified: true,
-        start: match.index,
-        end: match.index + match[0].length,
-        matchedText: match[0],
-      };
-    }
-  } catch {
+  const normSource = normalizeWithOffsets(sourceText);
+  const normEvidence = normalizeWithOffsets(cleanEvidence).text;
+  if (!normEvidence) {
     return { verified: false, start: -1, end: -1, matchedText: '' };
+  }
+
+  const normIdx = normSource.text.indexOf(normEvidence);
+  if (normIdx !== -1) {
+    const start = normSource.starts[normIdx];
+    const end = normSource.ends[normIdx + normEvidence.length - 1];
+    return {
+      verified: true,
+      start,
+      end,
+      matchedText: sourceText.slice(start, end),
+    };
   }
 
   return { verified: false, start: -1, end: -1, matchedText: '' };
@@ -195,8 +238,15 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
-function asTrimmedString(value: unknown, fallback = ''): string {
-  return typeof value === 'string' ? value.trim() : fallback;
+const MAX_REQUIREMENTS = 80;
+const MAX_DELIVERABLES = 80;
+const MAX_QUESTIONS = 60;
+
+function asTrimmedString(value: unknown, fallback = '', maxLen = 1000): string {
+  if (typeof value !== 'string') return fallback;
+  const trimmed = value.trim();
+  if (!trimmed) return fallback;
+  return trimmed.length > maxLen ? trimmed.slice(0, maxLen) : trimmed;
 }
 
 export function validateAndNormalizeBrief(raw: unknown, sourceText: string): ValidationResult {
@@ -209,35 +259,39 @@ export function validateAndNormalizeBrief(raw: unknown, sourceText: string): Val
     return { ok: false, error: 'Source request text cannot be empty.' };
   }
 
-  const title = asTrimmedString(raw.title) || 'Untitled Project Brief';
-  const summary =
-    asTrimmedString(raw.summary) || 'Structured brief extracted from the pasted request.';
+  const title = asTrimmedString(raw.title, 'Untitled Project Brief', 160);
+  const summary = asTrimmedString(
+    raw.summary,
+    'Structured brief extracted from the pasted request.',
+    1000,
+  );
 
   if (!Array.isArray(raw.requirements)) {
     return { ok: false, error: 'AI response is missing the requirements list.' };
   }
 
   const requirements: RequirementItem[] = [];
-  for (let i = 0; i < raw.requirements.length; i++) {
+  const reqLimit = Math.min(raw.requirements.length, MAX_REQUIREMENTS);
+  for (let i = 0; i < reqLimit; i++) {
     const entry = raw.requirements[i];
     if (!isRecord(entry)) continue;
 
-    const reqTitle = asTrimmedString(entry.title);
+    const reqTitle = asTrimmedString(entry.title, '', 200);
     if (!reqTitle) continue;
 
-    const statusRaw = asTrimmedString(entry.status).toLowerCase() as RequirementStatus;
+    const statusRaw = asTrimmedString(entry.status, '', 32).toLowerCase() as RequirementStatus;
     const status: RequirementStatus = VALID_REQ_STATUSES.includes(statusRaw)
       ? statusRaw
       : 'unclear';
 
-    const category = asTrimmedString(entry.category) || 'Scope';
-    const note = asTrimmedString(entry.note);
+    const category = asTrimmedString(entry.category, 'Scope', 64);
+    const note = asTrimmedString(entry.note, '', 600);
 
     // Enforce "No invented requirements": missing items never carry fabricated evidence quotes
     let evidence: string | null = null;
     let evidenceVerified = false;
     if (status !== 'missing') {
-      const candidate = asTrimmedString(entry.evidence);
+      const candidate = asTrimmedString(entry.evidence, '', 1000);
       if (candidate) {
         const match = verifyEvidenceQuote(trimmedSource, candidate);
         evidence = match.verified ? match.matchedText : candidate;
@@ -262,12 +316,13 @@ export function validateAndNormalizeBrief(raw: unknown, sourceText: string): Val
 
   const deliverables: DeliverableItem[] = [];
   if (Array.isArray(raw.deliverables)) {
-    for (let i = 0; i < raw.deliverables.length; i++) {
+    const delivLimit = Math.min(raw.deliverables.length, MAX_DELIVERABLES);
+    for (let i = 0; i < delivLimit; i++) {
       const entry = raw.deliverables[i];
       if (!isRecord(entry)) continue;
-      const label = asTrimmedString(entry.label);
+      const label = asTrimmedString(entry.label, '', 240);
       if (!label) continue;
-      const statusRaw = asTrimmedString(entry.status).toLowerCase() as DeliverableStatus;
+      const statusRaw = asTrimmedString(entry.status, '', 32).toLowerCase() as DeliverableStatus;
       const status: DeliverableStatus = VALID_DELIV_STATUSES.includes(statusRaw)
         ? statusRaw
         : 'to_confirm';
@@ -282,16 +337,17 @@ export function validateAndNormalizeBrief(raw: unknown, sourceText: string): Val
 
   const questions: ClientQuestion[] = [];
   if (Array.isArray(raw.questions)) {
-    for (let i = 0; i < raw.questions.length; i++) {
+    const qLimit = Math.min(raw.questions.length, MAX_QUESTIONS);
+    for (let i = 0; i < qLimit; i++) {
       const entry = raw.questions[i];
       if (!isRecord(entry)) continue;
-      const questionText = asTrimmedString(entry.question);
+      const questionText = asTrimmedString(entry.question, '', 500);
       if (!questionText) continue;
-      const priorityRaw = asTrimmedString(entry.priority).toLowerCase() as QuestionPriority;
+      const priorityRaw = asTrimmedString(entry.priority, '', 16).toLowerCase() as QuestionPriority;
       const priority: QuestionPriority = VALID_PRIORITIES.includes(priorityRaw)
         ? priorityRaw
         : 'medium';
-      const reason = asTrimmedString(entry.reason);
+      const reason = asTrimmedString(entry.reason, '', 400);
       questions.push({
         id: makeId('q', i),
         question: questionText,
