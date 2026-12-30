@@ -1,7 +1,7 @@
 import { useState } from 'react';
 import { motion } from 'framer-motion';
 import { ArrowUpRight, Check, FilePlus2, Pencil, Trash2, X } from 'lucide-react';
-import { countByStatus } from '../lib/briefSchema';
+import { FIELD_LIMITS, countByStatus, formatSafeDate } from '../lib/briefSchema';
 import { PosterEdgeMotion } from './PosterEdgeMotion';
 import type { ProjectBrief } from '../types/brief';
 
@@ -129,11 +129,7 @@ export function SavedBriefsView({
               const isEditing = editingId === brief.id;
               const isCurrent = brief.id === activeBriefId;
               const isLast = idx === briefs.length - 1;
-              const updatedLabel = new Date(brief.updatedAt).toLocaleDateString('en-US', {
-                month: 'short',
-                day: 'numeric',
-                year: 'numeric',
-              });
+              const updatedLabel = formatSafeDate(brief.updatedAt);
 
               return (
                 <li
@@ -147,6 +143,7 @@ export function SavedBriefsView({
                       <div className="flex items-center gap-2">
                         <input
                           type="text"
+                          maxLength={FIELD_LIMITS.briefTitle}
                           value={draftTitle}
                           onChange={(e) => setDraftTitle(e.target.value)}
                           onKeyDown={(e) => {
@@ -230,7 +227,10 @@ export function SavedBriefsView({
                     </button>
                     <button
                       type="button"
-                      onClick={() => onDeleteBrief(brief.id)}
+                      onClick={() => {
+                        if (editingId === brief.id) setEditingId(null);
+                        onDeleteBrief(brief.id);
+                      }}
                       aria-label={`Delete ${brief.title}`}
                       className="rounded-full border-2 border-espresso bg-cream p-2 text-poster-red hover:bg-poster-red hover:text-cream transition-colors cursor-pointer"
                     >

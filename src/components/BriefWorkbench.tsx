@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { AnimatePresence, motion } from 'framer-motion';
 import { ArrowLeft, Bookmark, Copy, Download, RefreshCw } from 'lucide-react';
-import { countByStatus, splitSourceForHighlight } from '../lib/briefSchema';
+import { FIELD_LIMITS, countByStatus, splitSourceForHighlight } from '../lib/briefSchema';
 import type {
   ClientQuestion,
   DeliverableItem,
@@ -10,6 +10,7 @@ import type {
   WorkbenchTab,
 } from '../types/brief';
 import { DeliverablesTab } from './DeliverablesTab';
+import { ErrorBoundary } from './ErrorBoundary';
 import { PosterEdgeMotion } from './PosterEdgeMotion';
 import { QuestionsTab } from './QuestionsTab';
 import { RequirementsTab } from './RequirementsTab';
@@ -71,6 +72,12 @@ export function BriefWorkbench({
     el.style.height = `${el.scrollHeight}px`;
   }, [brief.summary]);
 
+  useEffect(() => {
+    if (activeReqId && !brief.requirements.some((r) => r.id === activeReqId)) {
+      setActiveReqId(null);
+    }
+  }, [activeReqId, brief.requirements]);
+
   const counts = countByStatus(brief.requirements);
   const activeReq = brief.requirements.find((r) => r.id === activeReqId) ?? null;
   const sourceSegments = splitSourceForHighlight(brief.sourceText, activeReq?.evidence ?? null);
@@ -131,6 +138,7 @@ export function BriefWorkbench({
             <input
               type="text"
               value={brief.title}
+              maxLength={FIELD_LIMITS.briefTitle}
               onChange={(e) => onUpdateMeta({ title: e.target.value })}
               placeholder="Project brief title"
               aria-label="Brief title"
@@ -140,6 +148,7 @@ export function BriefWorkbench({
               ref={summaryRef}
               rows={2}
               value={brief.summary}
+              maxLength={FIELD_LIMITS.briefSummary}
               onChange={(e) => onUpdateMeta({ summary: e.target.value })}
               placeholder="Add a brief summary describing what the client asked for..."
               aria-label="Brief summary"
@@ -200,6 +209,7 @@ export function BriefWorkbench({
                   <textarea
                     rows={8}
                     value={draftSource}
+                    maxLength={FIELD_LIMITS.sourceText}
                     onChange={(e) => setDraftSource(e.target.value)}
                     placeholder="Paste or edit the client request here..."
                     aria-label="Edit source project request"
@@ -312,6 +322,13 @@ export function BriefWorkbench({
             </div>
 
             <div className="p-4 sm:p-7">
+              <ErrorBoundary
+                resetKey={`${brief.id}-${activeTab}`}
+                fallbackTitle="Unable to display this section"
+                fallbackMessage="An unexpected error occurred while rendering this tab. Try switching tabs or returning to your saved briefs."
+                resetLabel="Switch to Requirements"
+                onReset={() => setActiveTab('requirements')}
+              >
               <AnimatePresence mode="wait">
                 {activeTab === 'requirements' && (
                   <motion.div
@@ -368,6 +385,7 @@ export function BriefWorkbench({
                   </motion.div>
                 )}
               </AnimatePresence>
+              </ErrorBoundary>
             </div>
           </motion.section>
         </div>

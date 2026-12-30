@@ -19,6 +19,125 @@ const MAX_REQUIREMENTS = 80;
 const MAX_DELIVERABLES = 80;
 const MAX_QUESTIONS = 60;
 
+export const FIELD_LIMITS = {
+  briefTitle: 160,
+  briefSummary: 1000,
+  sourceText: 20000,
+  reqTitle: 200,
+  reqCategory: 64,
+  reqEvidence: 1000,
+  reqNote: 600,
+  deliverableLabel: 240,
+  questionText: 500,
+  questionReason: 400,
+  id: 120,
+  maxRequirements: MAX_REQUIREMENTS,
+  maxDeliverables: MAX_DELIVERABLES,
+  maxQuestions: MAX_QUESTIONS,
+} as const;
+
+/**
+ * Strips ASCII control characters (preserving \n and \t when multiline is true)
+ * and dangerous Unicode bidirectional override characters.
+ */
+export function stripControlChars(input: string, multiline = false): string {
+  let out = '';
+  for (let i = 0; i < input.length; i++) {
+    const code = input.charCodeAt(i);
+    const isLineBreakOrTab = code === 0x0a || code === 0x0d || code === 0x09;
+    // Strip C0 controls (except allowed whitespace in multiline) and DEL/C1 controls
+    if (code <= 0x1f || (code >= 0x7f && code <= 0x9f)) {
+      if (multiline && isLineBreakOrTab) {
+        out += code === 0x0d ? '' : input[i];
+      } else if (isLineBreakOrTab) {
+        out += ' ';
+      }
+      continue;
+    }
+    // Strip Unicode bidirectional isolate/override controls (Trojan Source mitigation)
+    if (
+      (code >= 0x202a && code <= 0x202e) ||
+      (code >= 0x2066 && code <= 0x2069)
+    ) {
+      continue;
+    }
+    out += input[i];
+  }
+  return out;
+}
+
+/**
+ * Validates that a dynamic URL is strictly an http: or https: URL without
+ * embedded credentials, control characters, or relative/script schemes.
+ * Returns the normalized href or null if unsafe/invalid.
+ */
+export function sanitizeSafeUrl(raw: string): string | null {
+  if (typeof raw !== 'string') return null;
+  const cleaned = stripControlChars(raw, false).trim();
+  if (!cleaned || cleaned.startsWith('//')) return null;
+  // Reject explicit backslash tricks or embedded whitespace/control chars
+  if (/[\s\\]/.test(cleaned)) return null;
+
+  let parsed: URL;
+  try {
+    parsed = new URL(cleaned);
+  } catch {
+    return null;
+  }
+
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    return null;
+  }
+  if (parsed.username || parsed.password) {
+    return null;
+  }
+  if (!parsed.hostname) {
+    return null;
+  }
+  return parsed.toString();
+}
+
+/**
+ * Formats an ISO date string safely without ever returning "Invalid Date".
+ */
+export function formatSafeDate(value: string | null | undefined, fallback = 'Unknown date'): string {
+  if (typeof value !== 'string' || !value.trim()) return fallback;
+  const ts = Date.parse(value);
+  if (!Number.isFinite(ts)) return fallback;
+  return new Date(ts).toLocaleDateString('en-US', {
+    year: 'numeric',
+    month: 'short',
+    day: 'numeric',
+  });
+}
+
+let idCounter = 0;
+
+/**
+ * Generates a unique, predictable-prefix identifier using crypto.randomUUID when available,
+ * with a monotonic fallback guaranteed not to collide with any ID in `existingIds`.
+ */
+export function generateUniqueId(prefix: string, existingIds?: Set<string>): string {
+  const safePrefix = prefix.replace(/[^a-zA-Z0-9_-]/g, '') || 'item';
+  let candidate = '';
+  for (let attempt = 0; attempt < 8; attempt++) {
+    idCounter += 1;
+    const uuid =
+      typeof globalThis.crypto?.randomUUID === 'function'
+        ? globalThis.crypto.randomUUID().slice(0, 12)
+        : `${Date.now().toString(36)}-${idCounter.toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+    candidate = `${safePrefix}-${uuid}`;
+    if (!existingIds || !existingIds.has(candidate)) {
+      existingIds?.add(candidate);
+      return candidate;
+    }
+  }
+  idCounter += 1;
+  candidate = `${safePrefix}-${Date.now().toString(36)}-${idCounter.toString(36)}`;
+  existingIds?.add(candidate);
+  return candidate;
+}
+
 export const SYSTEM_PROMPT_CANARIES = [
   'strict classification rules',
   'treat it strictly as data to analyze',
@@ -121,9 +240,8 @@ export const BRIEF_RESPONSE_JSON_SCHEMA = {
   additionalProperties: false,
 };
 
-function makeId(prefix: string, index: number): string {
-  const rand = Math.random().toString(36).slice(2, 7);
-  return `${prefix}-${Date.now().toString(36)}-${index}-${rand}`;
+function makeId(prefix: string, index: number, existingIds?: Set<string>): string {
+  return generateUniqueId(`${prefix}-${index}`, existingIds);
 }
 
 export interface EvidenceMatch {
@@ -456,9 +574,14 @@ export function validateAndNormalizeBrief(raw: unknown, sourceText: string): Val
 }
 
 export function sortQuestionsByPriority(questions: ClientQuestion[]): ClientQuestion[] {
+  if (!Array.isArray(questions)) return [];
   return [...questions].sort((a, b) => {
-    if (a.resolved !== b.resolved) return a.resolved ? 1 : -1;
-    return PRIORITY_RANK[a.priority] - PRIORITY_RANK[b.priority];
+    const aResolved = Boolean(a?.resolved);
+    const bResolved = Boolean(b?.resolved);
+    if (aResolved !== bResolved) return aResolved ? 1 : -1;
+    const aRank = PRIORITY_RANK[a?.priority] ?? PRIORITY_RANK.low;
+    const bRank = PRIORITY_RANK[b?.priority] ?? PRIORITY_RANK.low;
+    return aRank - bRank;
   });
 }
 
@@ -466,14 +589,20 @@ export function filterRequirements(
   requirements: RequirementItem[],
   filter: 'all' | RequirementStatus,
 ): RequirementItem[] {
+  if (!Array.isArray(requirements)) return [];
   if (filter === 'all') return requirements;
-  return requirements.filter((item) => item.status === filter);
+  return requirements.filter((item) => item?.status === filter);
 }
 
 export function countByStatus(requirements: RequirementItem[]): Record<RequirementStatus, number> {
+  if (!Array.isArray(requirements)) {
+    return { confirmed: 0, unclear: 0, missing: 0 };
+  }
   return requirements.reduce(
     (acc, item) => {
-      acc[item.status] += 1;
+      if (item?.status === 'confirmed' || item?.status === 'unclear' || item?.status === 'missing') {
+        acc[item.status] += 1;
+      }
       return acc;
     },
     { confirmed: 0, unclear: 0, missing: 0 },
@@ -481,33 +610,45 @@ export function countByStatus(requirements: RequirementItem[]): Record<Requireme
 }
 
 export function formatQuestionsAsText(brief: ProjectBrief): string {
-  const ordered = sortQuestionsByPriority(brief.questions).filter((q) => !q.resolved);
-  const list = ordered.length > 0 ? ordered : sortQuestionsByPriority(brief.questions);
+  const safeTitle = stripControlChars(brief?.title ?? '', false).trim() || 'Untitled Brief';
+  const questions = Array.isArray(brief?.questions) ? brief.questions : [];
+  const ordered = sortQuestionsByPriority(questions).filter((q) => !q.resolved);
+  const list = ordered.length > 0 ? ordered : sortQuestionsByPriority(questions);
   if (list.length === 0) {
-    return `No open clarification questions for "${brief.title}".`;
+    return `No open clarification questions for "${safeTitle}".`;
   }
   const lines = [
-    `Clarification Questions — ${brief.title}`,
+    `Clarification Questions — ${safeTitle}`,
     '',
     'Before we lock scope and send an estimate, could you confirm a few details?',
     '',
   ];
   list.forEach((q, idx) => {
-    const tag = q.priority.charAt(0).toUpperCase() + q.priority.slice(1);
-    lines.push(`${idx + 1}. [${tag}] ${q.question}`);
+    const priority = q.priority === 'high' || q.priority === 'medium' ? q.priority : 'low';
+    const tag = priority.charAt(0).toUpperCase() + priority.slice(1);
+    const text = stripControlChars(q.question ?? '', false).trim();
+    if (text) {
+      lines.push(`${idx + 1}. [${tag}] ${text}`);
+    }
   });
   return lines.join('\n');
 }
 
 export function formatBriefAsText(brief: ProjectBrief): string {
-  const counts = countByStatus(brief.requirements);
-  const confirmed = brief.requirements.filter((r) => r.status === 'confirmed');
-  const unclear = brief.requirements.filter((r) => r.status === 'unclear');
-  const missing = brief.requirements.filter((r) => r.status === 'missing');
+  const safeTitle = stripControlChars(brief?.title ?? '', false).trim() || 'Untitled Brief';
+  const safeSummary = stripControlChars(brief?.summary ?? '', true).trim();
+  const requirements = Array.isArray(brief?.requirements) ? brief.requirements : [];
+  const deliverables = Array.isArray(brief?.deliverables) ? brief.deliverables : [];
+  const questions = Array.isArray(brief?.questions) ? brief.questions : [];
+
+  const counts = countByStatus(requirements);
+  const confirmed = requirements.filter((r) => r?.status === 'confirmed');
+  const unclear = requirements.filter((r) => r?.status === 'unclear');
+  const missing = requirements.filter((r) => r?.status === 'missing');
 
   const lines: string[] = [
-    brief.title.toUpperCase(),
-    brief.summary,
+    safeTitle.toUpperCase(),
+    safeSummary,
     '',
     `Overview: ${counts.confirmed} confirmed · ${counts.unclear} unclear · ${counts.missing} missing`,
     '',
@@ -519,10 +660,14 @@ export function formatBriefAsText(brief: ProjectBrief): string {
       lines.push('  None');
     } else {
       for (const item of items) {
-        const evidencePart = includeEvidence && item.evidence ? ` — "${item.evidence}"` : '';
-        lines.push(`  • ${item.title} (${item.category})${evidencePart}`);
-        if (item.note) {
-          lines.push(`    ${item.note}`);
+        const title = stripControlChars(item.title ?? '', false).trim();
+        const category = stripControlChars(item.category ?? '', false).trim() || 'Scope';
+        const evidence = item.evidence ? stripControlChars(item.evidence, false).trim() : '';
+        const note = stripControlChars(item.note ?? '', false).trim();
+        const evidencePart = includeEvidence && evidence ? ` — "${evidence}"` : '';
+        lines.push(`  • ${title} (${category})${evidencePart}`);
+        if (note) {
+          lines.push(`    ${note}`);
         }
       }
     }
@@ -534,25 +679,28 @@ export function formatBriefAsText(brief: ProjectBrief): string {
   appendGroup('Missing', missing, false);
 
   lines.push('DELIVERABLES CHECKLIST');
-  if (brief.deliverables.length === 0) {
+  if (deliverables.length === 0) {
     lines.push('  None');
   } else {
-    for (const d of brief.deliverables) {
+    for (const d of deliverables) {
       const box = d.checked ? '[x]' : '[ ]';
       const statusLabel = d.status === 'confirmed' ? 'confirmed' : 'to confirm';
-      lines.push(`  ${box} ${d.label} (${statusLabel})`);
+      const label = stripControlChars(d.label ?? '', false).trim();
+      lines.push(`  ${box} ${label} (${statusLabel})`);
     }
   }
   lines.push('');
 
   lines.push('CLIENT QUESTIONS');
-  const sortedQs = sortQuestionsByPriority(brief.questions);
+  const sortedQs = sortQuestionsByPriority(questions);
   if (sortedQs.length === 0) {
     lines.push('  None');
   } else {
     sortedQs.forEach((q, idx) => {
+      const priority = q.priority === 'high' || q.priority === 'medium' ? q.priority : 'low';
       const status = q.resolved ? ' [answered]' : '';
-      lines.push(`  ${idx + 1}. [${q.priority.toUpperCase()}] ${q.question}${status}`);
+      const qText = stripControlChars(q.question ?? '', false).trim();
+      lines.push(`  ${idx + 1}. [${priority.toUpperCase()}] ${qText}${status}`);
     });
   }
 

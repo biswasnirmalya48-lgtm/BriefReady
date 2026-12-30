@@ -1,7 +1,7 @@
 import { useState } from 'react';
 import { motion } from 'framer-motion';
 import { Check, Pencil, Plus, Trash2, X } from 'lucide-react';
-import { countByStatus, filterRequirements, verifyEvidenceQuote } from '../lib/briefSchema';
+import { FIELD_LIMITS, countByStatus, filterRequirements, verifyEvidenceQuote } from '../lib/briefSchema';
 import type { RequirementItem, RequirementStatus } from '../types/brief';
 
 interface RequirementsTabProps {
@@ -214,6 +214,7 @@ export function RequirementsTab({
             <input
               type="text"
               required
+              maxLength={FIELD_LIMITS.reqTitle}
               value={newTitle}
               onChange={(e) => setNewTitle(e.target.value)}
               placeholder="Requirement title"
@@ -234,6 +235,7 @@ export function RequirementsTab({
           <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
             <input
               type="text"
+              maxLength={FIELD_LIMITS.reqCategory}
               value={newCategory}
               onChange={(e) => setNewCategory(e.target.value)}
               placeholder="Category (e.g. Scope)"
@@ -243,6 +245,7 @@ export function RequirementsTab({
             {newStatus !== 'missing' && (
               <input
                 type="text"
+                maxLength={FIELD_LIMITS.reqEvidence}
                 value={newEvidence}
                 onChange={(e) => setNewEvidence(e.target.value)}
                 placeholder="Exact quote from request text"
@@ -253,6 +256,7 @@ export function RequirementsTab({
           </div>
           <input
             type="text"
+            maxLength={FIELD_LIMITS.reqNote}
             value={newNote}
             onChange={(e) => setNewNote(e.target.value)}
             placeholder="Short explanation of why this matters"
@@ -315,6 +319,7 @@ export function RequirementsTab({
                           <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
                             <input
                               type="text"
+                              maxLength={FIELD_LIMITS.reqTitle}
                               value={editTitle}
                               onChange={(e) => setEditTitle(e.target.value)}
                               aria-label="Edit requirement title"
@@ -334,6 +339,7 @@ export function RequirementsTab({
                           <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
                             <input
                               type="text"
+                              maxLength={FIELD_LIMITS.reqCategory}
                               value={editCategory}
                               onChange={(e) => setEditCategory(e.target.value)}
                               aria-label="Edit category"
@@ -343,6 +349,7 @@ export function RequirementsTab({
                             {editStatus !== 'missing' && (
                               <input
                                 type="text"
+                                maxLength={FIELD_LIMITS.reqEvidence}
                                 value={editEvidence}
                                 onChange={(e) => setEditEvidence(e.target.value)}
                                 aria-label="Edit evidence quote"
@@ -353,6 +360,7 @@ export function RequirementsTab({
                           </div>
                           <input
                             type="text"
+                            maxLength={FIELD_LIMITS.reqNote}
                             value={editNote}
                             onChange={(e) => setEditNote(e.target.value)}
                             aria-label="Edit note"
@@ -475,7 +483,10 @@ export function RequirementsTab({
                             </button>
                             <button
                               type="button"
-                              onClick={() => onDeleteReq(item.id)}
+                              onClick={() => {
+                                if (editingId === item.id) setEditingId(null);
+                                onDeleteReq(item.id);
+                              }}
                               aria-label={`Delete ${item.title}`}
                               className="rounded-full p-1.5 text-espresso-muted hover:bg-poster-red hover:text-cream transition-colors cursor-pointer"
                             >

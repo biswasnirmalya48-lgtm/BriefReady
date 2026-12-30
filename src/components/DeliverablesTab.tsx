@@ -1,6 +1,7 @@
 import { useState } from 'react';
 import { motion } from 'framer-motion';
 import { Check, Pencil, Plus, Trash2, X } from 'lucide-react';
+import { FIELD_LIMITS } from '../lib/briefSchema';
 import type { DeliverableItem, DeliverableStatus } from '../types/brief';
 
 interface DeliverablesTabProps {
@@ -90,6 +91,7 @@ export function DeliverablesTab({
                     <div className="flex flex-1 items-center gap-2">
                       <input
                         type="text"
+                        maxLength={FIELD_LIMITS.deliverableLabel}
                         value={editLabel}
                         onChange={(e) => setEditLabel(e.target.value)}
                         onKeyDown={(e) => {
@@ -157,7 +159,10 @@ export function DeliverablesTab({
                   </button>
                   <button
                     type="button"
-                    onClick={() => onDeleteDeliverable(item.id)}
+                    onClick={() => {
+                      if (editingId === item.id) setEditingId(null);
+                      onDeleteDeliverable(item.id);
+                    }}
                     aria-label={`Delete ${item.label}`}
                     className="rounded-full p-1.5 text-espresso-muted hover:bg-poster-red hover:text-cream transition-colors cursor-pointer"
                   >
@@ -173,6 +178,7 @@ export function DeliverablesTab({
       <form onSubmit={handleAdd} className="mt-5 flex flex-col gap-2.5 sm:flex-row">
         <input
           type="text"
+          maxLength={FIELD_LIMITS.deliverableLabel}
           value={newLabel}
           onChange={(e) => setNewLabel(e.target.value)}
           placeholder="Add a deliverable item..."

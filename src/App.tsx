@@ -1,18 +1,26 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { AnimatePresence, MotionConfig, motion } from 'framer-motion';
 import { AnalyzingState } from './components/AnalyzingState';
 import { BriefWorkbench } from './components/BriefWorkbench';
+import { ErrorBoundary } from './components/ErrorBoundary';
 import { HowItWorksView } from './components/HowItWorksView';
 import { RequestInputView } from './components/RequestInputView';
 import { SavedBriefsView } from './components/SavedBriefsView';
 import { TopBar } from './components/TopBar';
-import { formatBriefAsText, formatQuestionsAsText } from './lib/briefSchema';
+import {
+  FIELD_LIMITS,
+  formatBriefAsText,
+  formatQuestionsAsText,
+  generateUniqueId,
+  stripControlChars,
+} from './lib/briefSchema';
 import { exportBriefToPdf } from './lib/exportPdf';
 import {
-  deleteBriefFromStorage,
+  deleteBriefResult,
   loadSavedBriefs,
-  renameBriefInStorage,
-  saveBriefToStorage,
+  normalizeStoredBrief,
+  renameBriefResult,
+  saveBriefResult,
 } from './lib/storage';
 import type {
   AppView,
@@ -22,8 +30,19 @@ import type {
   RequirementItem,
 } from './types/brief';
 
-function makeLocalId(prefix: string): string {
-  return `${prefix}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
+/**
+ * Strips potentially sensitive or internal details from error strings before displaying in the UI.
+ */
+function sanitizeUiErrorMessage(raw: unknown, fallback: string): string {
+  if (typeof raw !== 'string') return fallback;
+  const cleaned = stripControlChars(raw, false).trim().slice(0, 220);
+  if (!cleaned) return fallback;
+  if (
+    /AIza[0-9A-Za-z_-]{10,}|GEMINI_API_KEY|REDIS_URL|stack\s*trace|\bat\s+\S+\s+\(/i.test(cleaned)
+  ) {
+    return fallback;
+  }
+  return cleaned;
 }
 
 export default function App() {
@@ -34,6 +53,11 @@ export default function App() {
   const [savedBriefs, setSavedBriefs] = useState<ProjectBrief[]>(() => loadSavedBriefs());
   const [activeBrief, setActiveBrief] = useState<ProjectBrief | null>(null);
   const [toast, setToast] = useState<string | null>(null);
+
+  const activeBriefRef = useRef<ProjectBrief | null>(activeBrief);
+  const savedBriefsRef = useRef<ProjectBrief[]>(savedBriefs);
+  activeBriefRef.current = activeBrief;
+  savedBriefsRef.current = savedBriefs;
 
   useEffect(() => {
     if (!toast) return;
@@ -47,27 +71,45 @@ export default function App() {
     activeBrief && savedBriefs.some((b) => b.id === activeBrief.id),
   );
 
-  // Persist edits automatically when the active brief is already saved
+  // Compute brief updates synchronously outside React state updaters to prevent
+  // stale closures, side effects in updaters, and copy/export drift on rapid edits.
   const updateActiveBrief = (updater: (prev: ProjectBrief) => ProjectBrief) => {
-    setActiveBrief((prev) => {
-      if (!prev) return prev;
-      const next = { ...updater(prev), updatedAt: new Date().toISOString() };
-      if (savedBriefs.some((b) => b.id === prev.id)) {
-        const persisted = saveBriefToStorage(next);
-        setSavedBriefs(persisted);
+    const current = activeBriefRef.current;
+    if (!current) return;
+
+    const candidate = updater(current);
+    const next: ProjectBrief = {
+      ...candidate,
+      id: current.id,
+      createdAt: current.createdAt,
+      updatedAt: new Date().toISOString(),
+    };
+
+    activeBriefRef.current = next;
+    setActiveBrief(next);
+
+    if (savedBriefsRef.current.some((b) => b.id === current.id)) {
+      const result = saveBriefResult(next);
+      savedBriefsRef.current = result.briefs;
+      setSavedBriefs(result.briefs);
+      if (!result.ok && result.error) {
+        showToast(result.error);
       }
-      return next;
-    });
+    }
   };
 
   const runAnalysis = async (textToAnalyze: string) => {
-    const trimmed = textToAnalyze.trim();
-    if (!trimmed) {
+    const cleaned = stripControlChars(textToAnalyze, true).trim();
+    if (!cleaned) {
       setError('Paste a project request before analyzing.');
       return;
     }
-    if (trimmed.length < 10) {
+    if (cleaned.length < 10) {
       setError('Please enter at least a short sentence describing the project request.');
+      return;
+    }
+    if (cleaned.length > FIELD_LIMITS.sourceText) {
+      setError(`Please keep the request under ${FIELD_LIMITS.sourceText.toLocaleString()} characters.`);
       return;
     }
 
@@ -83,25 +125,39 @@ export default function App() {
       const response = await fetch('/api/analyze', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ text: trimmed }),
+        body: JSON.stringify({ text: cleaned }),
         signal: controller.signal,
       });
 
       const data = (await response.json().catch(() => ({}))) as {
-        brief?: ProjectBrief;
-        error?: string;
+        brief?: unknown;
+        error?: unknown;
       };
 
       if (!response.ok || !data.brief) {
-        setError(data.error || 'Could not analyze the request. Please try again.');
-        setIsAnalyzing(false);
+        setError(
+          sanitizeUiErrorMessage(data.error, 'Could not analyze the request. Please try again.'),
+        );
         return;
       }
 
-      setActiveBrief(data.brief);
-      const nextSaved = saveBriefToStorage(data.brief);
-      setSavedBriefs(nextSaved);
-      showToast('Brief ready and saved locally.');
+      // Defense-in-depth: validate the server payload client-side before rendering or storing
+      const validated = normalizeStoredBrief(data.brief);
+      if (!validated) {
+        setError('Received an unexpected response format. Please try again.');
+        return;
+      }
+
+      activeBriefRef.current = validated;
+      setActiveBrief(validated);
+      const saveResult = saveBriefResult(validated);
+      savedBriefsRef.current = saveResult.briefs;
+      setSavedBriefs(saveResult.briefs);
+      showToast(
+        saveResult.ok
+          ? 'Brief ready and saved locally.'
+          : saveResult.error || 'Brief ready, but could not be saved locally.',
+      );
     } catch (err) {
       if (err instanceof Error && err.name === 'AbortError') {
         setError('Analysis took too long and timed out. Please try again.');
@@ -116,17 +172,19 @@ export default function App() {
 
   const handleCreateBlankBrief = () => {
     const now = new Date().toISOString();
+    const existingBriefIds = new Set(savedBriefsRef.current.map((b) => b.id));
     const blank: ProjectBrief = {
-      id: makeLocalId('brief'),
+      id: generateUniqueId('brief', existingBriefIds),
       title: 'Untitled Brief',
       summary: '',
-      sourceText: requestText.trim(),
+      sourceText: stripControlChars(requestText, true).trim().slice(0, FIELD_LIMITS.sourceText),
       requirements: [],
       deliverables: [],
       questions: [],
       createdAt: now,
       updatedAt: now,
     };
+    activeBriefRef.current = blank;
     setActiveBrief(blank);
     setError(null);
     setActiveView('workspace');
@@ -134,6 +192,7 @@ export default function App() {
   };
 
   const handleNewBrief = () => {
+    activeBriefRef.current = null;
     setActiveBrief(null);
     setRequestText('');
     setError(null);
@@ -156,9 +215,10 @@ export default function App() {
   };
 
   const handleExportPdf = () => {
-    if (!activeBrief) return;
+    const current = activeBriefRef.current;
+    if (!current) return;
     try {
-      exportBriefToPdf(activeBrief);
+      exportBriefToPdf(current);
       showToast('PDF downloaded.');
     } catch {
       showToast('Failed to generate PDF.');
@@ -166,34 +226,55 @@ export default function App() {
   };
 
   const handleSaveBrief = () => {
-    if (!activeBrief) return;
-    const next = saveBriefToStorage(activeBrief);
-    setSavedBriefs(next);
-    showToast('Brief saved in this browser.');
+    const current = activeBriefRef.current;
+    if (!current) return;
+    const result = saveBriefResult(current);
+    savedBriefsRef.current = result.briefs;
+    setSavedBriefs(result.briefs);
+    showToast(result.ok ? 'Brief saved in this browser.' : result.error || 'Could not save brief.');
   };
 
   const handleOpenSavedBrief = (brief: ProjectBrief) => {
-    setActiveBrief(brief);
-    setRequestText(brief.sourceText);
+    const validated = normalizeStoredBrief(brief);
+    if (!validated) {
+      showToast('This saved brief could not be opened because its data is invalid.');
+      return;
+    }
+    activeBriefRef.current = validated;
+    setActiveBrief(validated);
+    setRequestText(validated.sourceText);
     setError(null);
     setActiveView('workspace');
     window.scrollTo({ top: 0, behavior: 'smooth' });
   };
 
   const handleDeleteSavedBrief = (id: string) => {
-    const next = deleteBriefFromStorage(id);
-    setSavedBriefs(next);
-    if (activeBrief?.id === id) {
+    const result = deleteBriefResult(id);
+    savedBriefsRef.current = result.briefs;
+    setSavedBriefs(result.briefs);
+    if (activeBriefRef.current?.id === id) {
+      activeBriefRef.current = null;
       setActiveBrief(null);
     }
-    showToast('Brief deleted.');
+    showToast(result.ok ? 'Brief deleted.' : result.error || 'Brief removed for this session.');
   };
 
   const handleRenameSavedBrief = (id: string, newTitle: string) => {
-    const next = renameBriefInStorage(id, newTitle);
-    setSavedBriefs(next);
-    if (activeBrief?.id === id) {
-      setActiveBrief((prev) => (prev ? { ...prev, title: newTitle } : prev));
+    const result = renameBriefResult(id, newTitle);
+    savedBriefsRef.current = result.briefs;
+    setSavedBriefs(result.briefs);
+    if (!result.ok) {
+      if (result.error) showToast(result.error);
+      return;
+    }
+    if (activeBriefRef.current?.id === id && result.title) {
+      const updated = {
+        ...activeBriefRef.current,
+        title: result.title,
+        updatedAt: new Date().toISOString(),
+      };
+      activeBriefRef.current = updated;
+      setActiveBrief(updated);
     }
   };
 
@@ -219,136 +300,325 @@ export default function App() {
         />
 
         <div className="flex-1">
-          <AnimatePresence mode="wait">
-            <motion.div
-              key={pageKey}
-              initial={{ opacity: 0, y: 12 }}
-              animate={{ opacity: 1, y: 0 }}
-              exit={{ opacity: 0, y: -12 }}
-              transition={{ duration: 0.22, ease: [0.16, 1, 0.3, 1] }}
-            >
-              {activeView === 'saved' && (
-                <SavedBriefsView
-                  briefs={savedBriefs}
-                  activeBriefId={activeBrief?.id ?? null}
-                  onOpenBrief={handleOpenSavedBrief}
-                  onDeleteBrief={handleDeleteSavedBrief}
-                  onRenameBrief={handleRenameSavedBrief}
-                  onNewBrief={handleNewBrief}
-                  onCreateBlank={handleCreateBlankBrief}
-                />
-              )}
+          <ErrorBoundary
+            resetKey={pageKey}
+            fallbackTitle="Unable to display this view"
+            fallbackMessage="An unexpected error occurred while rendering this section. Your saved briefs are unaffected."
+            resetLabel="Return to Workspace"
+            onReset={handleNewBrief}
+          >
+            <AnimatePresence mode="wait">
+              <motion.div
+                key={pageKey}
+                initial={{ opacity: 0, y: 12 }}
+                animate={{ opacity: 1, y: 0 }}
+                exit={{ opacity: 0, y: -12 }}
+                transition={{ duration: 0.22, ease: [0.16, 1, 0.3, 1] }}
+              >
+                {activeView === 'saved' && (
+                  <SavedBriefsView
+                    briefs={savedBriefs}
+                    activeBriefId={activeBrief?.id ?? null}
+                    onOpenBrief={handleOpenSavedBrief}
+                    onDeleteBrief={handleDeleteSavedBrief}
+                    onRenameBrief={handleRenameSavedBrief}
+                    onNewBrief={handleNewBrief}
+                    onCreateBlank={handleCreateBlankBrief}
+                  />
+                )}
 
-              {activeView === 'how-it-works' && (
-                <HowItWorksView onStartBrief={() => handleNavigate('workspace')} />
-              )}
+                {activeView === 'how-it-works' && (
+                  <HowItWorksView onStartBrief={() => handleNavigate('workspace')} />
+                )}
 
-              {activeView === 'workspace' && isAnalyzing && <AnalyzingState />}
+                {activeView === 'workspace' && isAnalyzing && <AnalyzingState />}
 
-              {activeView === 'workspace' && !isAnalyzing && !activeBrief && (
-                <RequestInputView
-                  value={requestText}
-                  error={error}
-                  onChange={(next) => {
-                    setRequestText(next);
-                    if (error) setError(null);
-                  }}
-                  onAnalyze={() => void runAnalysis(requestText)}
-                  onCreateBlank={handleCreateBlankBrief}
-                />
-              )}
+                {activeView === 'workspace' && !isAnalyzing && !activeBrief && (
+                  <RequestInputView
+                    value={requestText}
+                    error={error}
+                    onChange={(next) => {
+                      setRequestText(stripControlChars(next, true).slice(0, FIELD_LIMITS.sourceText));
+                      if (error) setError(null);
+                    }}
+                    onAnalyze={() => void runAnalysis(requestText)}
+                    onCreateBlank={handleCreateBlankBrief}
+                  />
+                )}
 
-              {activeView === 'workspace' && !isAnalyzing && activeBrief && (
-                <BriefWorkbench
-                  brief={activeBrief}
-                  isSaved={isCurrentBriefSaved}
-                  onBackToInput={() => {
-                    setRequestText(activeBrief.sourceText);
-                    setActiveBrief(null);
-                    setError(null);
-                    window.scrollTo({ top: 0, behavior: 'smooth' });
-                  }}
-                  onUpdateMeta={(patch) =>
-                    updateActiveBrief((prev) => ({
-                      ...prev,
-                      ...patch,
-                    }))
-                  }
-                  onUpdateReq={(id, patch) =>
-                    updateActiveBrief((prev) => ({
-                      ...prev,
-                      requirements: prev.requirements.map((r) =>
-                        r.id === id ? { ...r, ...patch } : r,
-                      ),
-                    }))
-                  }
-                  onDeleteReq={(id) =>
-                    updateActiveBrief((prev) => ({
-                      ...prev,
-                      requirements: prev.requirements.filter((r) => r.id !== id),
-                    }))
-                  }
-                  onAddReq={(item: Omit<RequirementItem, 'id'>) =>
-                    updateActiveBrief((prev) => ({
-                      ...prev,
-                      requirements: [...prev.requirements, { ...item, id: makeLocalId('req') }],
-                    }))
-                  }
-                  onUpdateDeliverable={(id, patch) =>
-                    updateActiveBrief((prev) => ({
-                      ...prev,
-                      deliverables: prev.deliverables.map((d) =>
-                        d.id === id ? { ...d, ...patch } : d,
-                      ),
-                    }))
-                  }
-                  onDeleteDeliverable={(id) =>
-                    updateActiveBrief((prev) => ({
-                      ...prev,
-                      deliverables: prev.deliverables.filter((d) => d.id !== id),
-                    }))
-                  }
-                  onAddDeliverable={(item: Omit<DeliverableItem, 'id'>) =>
-                    updateActiveBrief((prev) => ({
-                      ...prev,
-                      deliverables: [
-                        ...prev.deliverables,
-                        { ...item, id: makeLocalId('deliv') },
-                      ],
-                    }))
-                  }
-                  onUpdateQuestion={(id, patch) =>
-                    updateActiveBrief((prev) => ({
-                      ...prev,
-                      questions: prev.questions.map((q) => (q.id === id ? { ...q, ...patch } : q)),
-                    }))
-                  }
-                  onDeleteQuestion={(id) =>
-                    updateActiveBrief((prev) => ({
-                      ...prev,
-                      questions: prev.questions.filter((q) => q.id !== id),
-                    }))
-                  }
-                  onAddQuestion={(item: Omit<ClientQuestion, 'id'>) =>
-                    updateActiveBrief((prev) => ({
-                      ...prev,
-                      questions: [...prev.questions, { ...item, id: makeLocalId('q') }],
-                    }))
-                  }
-                  onReanalyzeSource={(newText) => {
-                    setRequestText(newText);
-                    void runAnalysis(newText);
-                  }}
-                  onCopyBrief={() => void handleCopyText(formatBriefAsText(activeBrief), 'Brief')}
-                  onCopyQuestions={() =>
-                    void handleCopyText(formatQuestionsAsText(activeBrief), 'Client questions')
-                  }
-                  onExportPdf={handleExportPdf}
-                  onSaveBrief={handleSaveBrief}
-                />
-              )}
-            </motion.div>
-          </AnimatePresence>
+                {activeView === 'workspace' && !isAnalyzing && activeBrief && (
+                  <BriefWorkbench
+                    brief={activeBrief}
+                    isSaved={isCurrentBriefSaved}
+                    onBackToInput={() => {
+                      setRequestText(activeBriefRef.current?.sourceText ?? '');
+                      activeBriefRef.current = null;
+                      setActiveBrief(null);
+                      setError(null);
+                      window.scrollTo({ top: 0, behavior: 'smooth' });
+                    }}
+                    onUpdateMeta={(patch) =>
+                      updateActiveBrief((prev) => ({
+                        ...prev,
+                        ...(patch.title !== undefined
+                          ? { title: stripControlChars(patch.title, false).slice(0, FIELD_LIMITS.briefTitle) }
+                          : {}),
+                        ...(patch.summary !== undefined
+                          ? { summary: stripControlChars(patch.summary, true).slice(0, FIELD_LIMITS.briefSummary) }
+                          : {}),
+                      }))
+                    }
+                    onUpdateReq={(id, patch) =>
+                      updateActiveBrief((prev) => ({
+                        ...prev,
+                        requirements: prev.requirements.map((r) => {
+                          if (r.id !== id) return r;
+                          const nextStatus =
+                            patch.status === 'confirmed' ||
+                            patch.status === 'unclear' ||
+                            patch.status === 'missing'
+                              ? patch.status
+                              : r.status;
+                          return {
+                            ...r,
+                            ...patch,
+                            id: r.id,
+                            status: nextStatus,
+                            title:
+                              patch.title !== undefined
+                                ? stripControlChars(patch.title, false).trim().slice(0, FIELD_LIMITS.reqTitle) ||
+                                  r.title
+                                : r.title,
+                            category:
+                              patch.category !== undefined
+                                ? stripControlChars(patch.category, false).trim().slice(0, FIELD_LIMITS.reqCategory) ||
+                                  'Scope'
+                                : r.category,
+                            note:
+                              patch.note !== undefined
+                                ? stripControlChars(patch.note, false).trim().slice(0, FIELD_LIMITS.reqNote)
+                                : r.note,
+                            evidence:
+                              nextStatus === 'missing'
+                                ? null
+                                : patch.evidence !== undefined
+                                  ? patch.evidence
+                                    ? stripControlChars(patch.evidence, false).trim().slice(0, FIELD_LIMITS.reqEvidence)
+                                    : null
+                                  : r.evidence,
+                            evidenceVerified:
+                              nextStatus === 'missing'
+                                ? false
+                                : patch.evidenceVerified !== undefined
+                                  ? Boolean(patch.evidenceVerified)
+                                  : r.evidenceVerified,
+                          };
+                        }),
+                      }))
+                    }
+                    onDeleteReq={(id) =>
+                      updateActiveBrief((prev) => ({
+                        ...prev,
+                        requirements: prev.requirements.filter((r) => r.id !== id),
+                      }))
+                    }
+                    onAddReq={(item: Omit<RequirementItem, 'id'>) =>
+                      updateActiveBrief((prev) => {
+                        if (prev.requirements.length >= FIELD_LIMITS.maxRequirements) {
+                          showToast(`Maximum of ${FIELD_LIMITS.maxRequirements} requirements reached.`);
+                          return prev;
+                        }
+                        const cleanTitle = stripControlChars(item.title, false)
+                          .trim()
+                          .slice(0, FIELD_LIMITS.reqTitle);
+                        if (!cleanTitle) return prev;
+                        const existingIds = new Set(prev.requirements.map((r) => r.id));
+                        return {
+                          ...prev,
+                          requirements: [
+                            ...prev.requirements,
+                            {
+                              id: generateUniqueId('req', existingIds),
+                              title: cleanTitle,
+                              status:
+                                item.status === 'confirmed' ||
+                                item.status === 'unclear' ||
+                                item.status === 'missing'
+                                  ? item.status
+                                  : 'unclear',
+                              category:
+                                stripControlChars(item.category, false)
+                                  .trim()
+                                  .slice(0, FIELD_LIMITS.reqCategory) || 'Scope',
+                              note: stripControlChars(item.note, false)
+                                .trim()
+                                .slice(0, FIELD_LIMITS.reqNote),
+                              evidence:
+                                item.status === 'missing' || !item.evidence
+                                  ? null
+                                  : stripControlChars(item.evidence, false)
+                                      .trim()
+                                      .slice(0, FIELD_LIMITS.reqEvidence),
+                              evidenceVerified:
+                                item.status === 'missing' ? false : Boolean(item.evidenceVerified),
+                            },
+                          ],
+                        };
+                      })
+                    }
+                    onUpdateDeliverable={(id, patch) =>
+                      updateActiveBrief((prev) => ({
+                        ...prev,
+                        deliverables: prev.deliverables.map((d) => {
+                          if (d.id !== id) return d;
+                          return {
+                            ...d,
+                            ...patch,
+                            id: d.id,
+                            label:
+                              patch.label !== undefined
+                                ? stripControlChars(patch.label, false)
+                                    .trim()
+                                    .slice(0, FIELD_LIMITS.deliverableLabel) || d.label
+                                : d.label,
+                            status:
+                              patch.status === 'confirmed' || patch.status === 'to_confirm'
+                                ? patch.status
+                                : d.status,
+                            checked:
+                              patch.checked !== undefined ? Boolean(patch.checked) : d.checked,
+                          };
+                        }),
+                      }))
+                    }
+                    onDeleteDeliverable={(id) =>
+                      updateActiveBrief((prev) => ({
+                        ...prev,
+                        deliverables: prev.deliverables.filter((d) => d.id !== id),
+                      }))
+                    }
+                    onAddDeliverable={(item: Omit<DeliverableItem, 'id'>) =>
+                      updateActiveBrief((prev) => {
+                        if (prev.deliverables.length >= FIELD_LIMITS.maxDeliverables) {
+                          showToast(`Maximum of ${FIELD_LIMITS.maxDeliverables} deliverables reached.`);
+                          return prev;
+                        }
+                        const cleanLabel = stripControlChars(item.label, false)
+                          .trim()
+                          .slice(0, FIELD_LIMITS.deliverableLabel);
+                        if (!cleanLabel) return prev;
+                        const existingIds = new Set(prev.deliverables.map((d) => d.id));
+                        return {
+                          ...prev,
+                          deliverables: [
+                            ...prev.deliverables,
+                            {
+                              id: generateUniqueId('deliv', existingIds),
+                              label: cleanLabel,
+                              status: item.status === 'confirmed' ? 'confirmed' : 'to_confirm',
+                              checked: Boolean(item.checked),
+                            },
+                          ],
+                        };
+                      })
+                    }
+                    onUpdateQuestion={(id, patch) =>
+                      updateActiveBrief((prev) => ({
+                        ...prev,
+                        questions: prev.questions.map((q) => {
+                          if (q.id !== id) return q;
+                          return {
+                            ...q,
+                            ...patch,
+                            id: q.id,
+                            question:
+                              patch.question !== undefined
+                                ? stripControlChars(patch.question, false)
+                                    .trim()
+                                    .slice(0, FIELD_LIMITS.questionText) || q.question
+                                : q.question,
+                            priority:
+                              patch.priority === 'high' ||
+                              patch.priority === 'medium' ||
+                              patch.priority === 'low'
+                                ? patch.priority
+                                : q.priority,
+                            reason:
+                              patch.reason !== undefined
+                                ? stripControlChars(patch.reason, false)
+                                    .trim()
+                                    .slice(0, FIELD_LIMITS.questionReason)
+                                : q.reason,
+                            resolved:
+                              patch.resolved !== undefined ? Boolean(patch.resolved) : q.resolved,
+                          };
+                        }),
+                      }))
+                    }
+                    onDeleteQuestion={(id) =>
+                      updateActiveBrief((prev) => ({
+                        ...prev,
+                        questions: prev.questions.filter((q) => q.id !== id),
+                      }))
+                    }
+                    onAddQuestion={(item: Omit<ClientQuestion, 'id'>) =>
+                      updateActiveBrief((prev) => {
+                        if (prev.questions.length >= FIELD_LIMITS.maxQuestions) {
+                          showToast(`Maximum of ${FIELD_LIMITS.maxQuestions} questions reached.`);
+                          return prev;
+                        }
+                        const cleanQuestion = stripControlChars(item.question, false)
+                          .trim()
+                          .slice(0, FIELD_LIMITS.questionText);
+                        if (!cleanQuestion) return prev;
+                        const existingIds = new Set(prev.questions.map((q) => q.id));
+                        return {
+                          ...prev,
+                          questions: [
+                            ...prev.questions,
+                            {
+                              id: generateUniqueId('q', existingIds),
+                              question: cleanQuestion,
+                              priority:
+                                item.priority === 'high' ||
+                                item.priority === 'medium' ||
+                                item.priority === 'low'
+                                  ? item.priority
+                                  : 'medium',
+                              reason: stripControlChars(item.reason, false)
+                                .trim()
+                                .slice(0, FIELD_LIMITS.questionReason),
+                              resolved: Boolean(item.resolved),
+                            },
+                          ],
+                        };
+                      })
+                    }
+                    onReanalyzeSource={(newText) => {
+                      const cleaned = stripControlChars(newText, true).slice(
+                        0,
+                        FIELD_LIMITS.sourceText,
+                      );
+                      setRequestText(cleaned);
+                      void runAnalysis(cleaned);
+                    }}
+                    onCopyBrief={() => {
+                      const current = activeBriefRef.current;
+                      if (current) void handleCopyText(formatBriefAsText(current), 'Brief');
+                    }}
+                    onCopyQuestions={() => {
+                      const current = activeBriefRef.current;
+                      if (current) {
+                        void handleCopyText(formatQuestionsAsText(current), 'Client questions');
+                      }
+                    }}
+                    onExportPdf={handleExportPdf}
+                    onSaveBrief={handleSaveBrief}
+                  />
+                )}
+              </motion.div>
+            </AnimatePresence>
+          </ErrorBoundary>
         </div>
 
         {/* Crisp animated toast */}

@@ -1,7 +1,7 @@
 import { useState } from 'react';
 import { motion } from 'framer-motion';
 import { Check, Copy, Pencil, Plus, Trash2, X } from 'lucide-react';
-import { sortQuestionsByPriority } from '../lib/briefSchema';
+import { FIELD_LIMITS, sortQuestionsByPriority } from '../lib/briefSchema';
 import type { ClientQuestion, QuestionPriority } from '../types/brief';
 
 interface QuestionsTabProps {
@@ -124,6 +124,7 @@ export function QuestionsTab({
                     <div className="flex-1 space-y-2">
                       <textarea
                         rows={2}
+                        maxLength={FIELD_LIMITS.questionText}
                         value={editText}
                         onChange={(e) => setEditText(e.target.value)}
                         aria-label="Edit client question"
@@ -201,7 +202,10 @@ export function QuestionsTab({
                     </button>
                     <button
                       type="button"
-                      onClick={() => onDeleteQuestion(q.id)}
+                      onClick={() => {
+                        if (editingId === q.id) setEditingId(null);
+                        onDeleteQuestion(q.id);
+                      }}
                       aria-label={`Delete question ${idx + 1}`}
                       className="rounded-full p-1.5 text-espresso-muted hover:bg-poster-red hover:text-cream transition-colors cursor-pointer"
                     >
@@ -219,6 +223,7 @@ export function QuestionsTab({
         <div className="flex flex-col gap-2.5 sm:flex-row">
           <input
             type="text"
+            maxLength={FIELD_LIMITS.questionText}
             value={newQuestion}
             onChange={(e) => setNewQuestion(e.target.value)}
             placeholder="Add a clarification question for the client..."
@@ -247,6 +252,7 @@ export function QuestionsTab({
         </div>
         <input
           type="text"
+          maxLength={FIELD_LIMITS.questionReason}
           value={newReason}
           onChange={(e) => setNewReason(e.target.value)}
           placeholder="Optional note on which gap this question resolves"
