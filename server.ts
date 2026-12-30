@@ -29,6 +29,7 @@ const DEFAULT_RATE_LIMIT_WINDOW_MS = 15 * 60 * 1000;
 const DEFAULT_API_RATE_LIMIT_MAX = 60;
 const DEFAULT_ANALYZE_RATE_LIMIT_MAX = 15;
 const DEFAULT_REQUEST_TIMEOUT_MS = 28000;
+const DEFAULT_SHUTDOWN_TIMEOUT_MS = 10000;
 const DEFAULT_MAX_CONCURRENT_ANALYSES = 10;
 
 export const SYSTEM_INSTRUCTION = `You are BriefReady, a careful project-requirements analyst.
@@ -96,9 +97,155 @@ export const analyzeRequestSchema = z
 
 export function parsePositiveInt(value: string | undefined, fallback: number): number {
   if (!value) return fallback;
-  const parsed = Number.parseInt(value, 10);
-  if (!Number.isFinite(parsed) || parsed <= 0) return fallback;
+  const trimmed = value.trim();
+  if (!/^\d+$/.test(trimmed)) return fallback;
+  const parsed = Number.parseInt(trimmed, 10);
+  if (!Number.isSafeInteger(parsed) || parsed <= 0) return fallback;
   return parsed;
+}
+
+export type TrustProxyValue = false | number | 'loopback';
+
+export function parseTrustProxy(
+  rawValue: string | undefined,
+  isProduction: boolean,
+): TrustProxyValue {
+  if (rawValue === undefined || rawValue.trim() === '') {
+    return 1;
+  }
+  const normalized = rawValue.trim().toLowerCase();
+  if (normalized === 'false' || normalized === '0') {
+    return false;
+  }
+  if (normalized === 'loopback') {
+    return 'loopback';
+  }
+  if (normalized === 'true') {
+    if (isProduction) {
+      throw new Error(
+        'TRUST_PROXY="true" is not allowed in production. Use a hop count (e.g., "1"), "loopback", or "false".',
+      );
+    }
+    return 1;
+  }
+  if (/^\d+$/.test(normalized)) {
+    const hops = Number.parseInt(normalized, 10);
+    if (Number.isSafeInteger(hops) && hops >= 0 && hops <= 10) {
+      return hops;
+    }
+  }
+  throw new Error(
+    'TRUST_PROXY must be a non-negative integer hop count (0-10), "loopback", or "false".',
+  );
+}
+
+function assertValidPositiveIntEnv(
+  env: NodeJS.ProcessEnv,
+  name: string,
+  min = 1,
+  max = Number.MAX_SAFE_INTEGER,
+): void {
+  const raw = env[name]?.trim();
+  if (!raw) return;
+  if (!/^\d+$/.test(raw)) {
+    throw new Error(`${name} must be a positive integer.`);
+  }
+  const parsed = Number.parseInt(raw, 10);
+  if (!Number.isSafeInteger(parsed) || parsed < min || parsed > max) {
+    throw new Error(`${name} must be an integer between ${min} and ${max}.`);
+  }
+}
+
+export interface ProductionConfigValidationResult {
+  port: number;
+  trustProxy: TrustProxyValue;
+  requestTimeoutMs: number;
+  shutdownTimeoutMs: number;
+  apiRateLimitMax: number;
+  analyzeRateLimitMax: number;
+  allowedOrigins: Set<string>;
+}
+
+/**
+ * Validates all production environment variables at startup and fails fast with
+ * a clear message (never echoing secret values) when configuration is invalid.
+ */
+export function validateProductionConfig(
+  env: NodeJS.ProcessEnv,
+): ProductionConfigValidationResult {
+  const portRaw = env.PORT?.trim();
+  assertValidPositiveIntEnv(env, 'PORT', 1, 65535);
+  assertValidPositiveIntEnv(env, 'DEFAULT_APP_PORT', 1, 65535);
+  assertValidPositiveIntEnv(env, 'RATE_LIMIT_MAX', 1, 100000);
+  assertValidPositiveIntEnv(env, 'ANALYZE_RATE_LIMIT_MAX', 1, 100000);
+  assertValidPositiveIntEnv(env, 'REQUEST_TIMEOUT_MS', 1000, 120000);
+  assertValidPositiveIntEnv(env, 'SHUTDOWN_TIMEOUT_MS', 500, 120000);
+
+  const trustProxy = parseTrustProxy(env.TRUST_PROXY, true);
+
+  const appUrlRaw = env.APP_URL?.trim();
+  if (appUrlRaw) {
+    if (!normalizeOrigin(appUrlRaw)) {
+      throw new Error('APP_URL must be a valid http:// or https:// URL.');
+    }
+  }
+
+  const allowedOriginsRaw = env.ALLOWED_ORIGINS?.trim();
+  if (allowedOriginsRaw) {
+    const entries = allowedOriginsRaw.split(',').map((entry) => entry.trim()).filter(Boolean);
+    for (const entry of entries) {
+      if (entry === '*') {
+        throw new Error('ALLOWED_ORIGINS must not contain wildcard "*".');
+      }
+      if (!normalizeOrigin(entry)) {
+        throw new Error('ALLOWED_ORIGINS contains an invalid origin URL.');
+      }
+    }
+  }
+
+  const requireShared = env.REQUIRE_SHARED_RATE_LIMIT?.trim();
+  if (requireShared && requireShared !== 'true' && requireShared !== 'false') {
+    throw new Error('REQUIRE_SHARED_RATE_LIMIT must be "true" or "false".');
+  }
+
+  const redisUrlRaw = env.REDIS_URL?.trim() ?? '';
+  if (redisUrlRaw) {
+    let parsedRedis: URL;
+    try {
+      parsedRedis = new URL(redisUrlRaw);
+    } catch {
+      throw new Error('REDIS_URL is not a valid URL.');
+    }
+    if (parsedRedis.protocol !== 'redis:' && parsedRedis.protocol !== 'rediss:') {
+      throw new Error('REDIS_URL must use the redis:// or rediss:// scheme.');
+    }
+  } else if (requireShared === 'true') {
+    throw new Error('REDIS_URL is required when REQUIRE_SHARED_RATE_LIMIT=true in production.');
+  }
+
+  const requireGeminiKey = env.REQUIRE_GEMINI_API_KEY?.trim();
+  if (requireGeminiKey && requireGeminiKey !== 'true' && requireGeminiKey !== 'false') {
+    throw new Error('REQUIRE_GEMINI_API_KEY must be "true" or "false".');
+  }
+  if (requireGeminiKey === 'true' && !(env.GEMINI_API_KEY?.trim())) {
+    throw new Error('GEMINI_API_KEY is required when REQUIRE_GEMINI_API_KEY=true in production.');
+  }
+
+  const defaultPort = parsePositiveInt(env.DEFAULT_APP_PORT, DEFAULT_PORT);
+  const port = portRaw ? parsePositiveInt(portRaw, defaultPort) : defaultPort;
+
+  return {
+    port,
+    trustProxy,
+    requestTimeoutMs: parsePositiveInt(env.REQUEST_TIMEOUT_MS, DEFAULT_REQUEST_TIMEOUT_MS),
+    shutdownTimeoutMs: parsePositiveInt(env.SHUTDOWN_TIMEOUT_MS, DEFAULT_SHUTDOWN_TIMEOUT_MS),
+    apiRateLimitMax: parsePositiveInt(env.RATE_LIMIT_MAX, DEFAULT_API_RATE_LIMIT_MAX),
+    analyzeRateLimitMax: parsePositiveInt(env.ANALYZE_RATE_LIMIT_MAX, DEFAULT_ANALYZE_RATE_LIMIT_MAX),
+    allowedOrigins: parseAllowedOrigins({
+      appUrl: env.APP_URL,
+      allowedOrigins: env.ALLOWED_ORIGINS,
+    }),
+  };
 }
 
 export function normalizeOrigin(rawOrigin: string): string | null {
@@ -451,7 +598,7 @@ export interface CreateAppOptions {
   isProduction?: boolean;
   enableCsp?: boolean;
   allowedOrigins?: string[];
-  trustProxy?: boolean | number;
+  trustProxy?: boolean | number | string;
   apiKey?: string | null;
   analyzeFn?: (requestText: string, signal: AbortSignal) => Promise<string>;
   apiRateLimitMax?: number;
@@ -464,7 +611,110 @@ export interface CreateAppOptions {
   requireSharedRateLimit?: boolean;
   requestTimeoutMs?: number;
   maxConcurrentAnalyses?: number;
+  distPath?: string;
+  checkDistInProduction?: boolean;
   logger?: Pick<Console, 'error' | 'warn'>;
+}
+
+const SENSITIVE_ROOT_FILES = new Set([
+  '/server.ts',
+  '/server.js',
+  '/package.json',
+  '/package-lock.json',
+  '/bun.lock',
+  '/bun.lockb',
+  '/tsconfig.json',
+  '/vite.config.ts',
+  '/deployment.md',
+  '/readme.md',
+  '/metadata.json',
+]);
+
+export function isBlockedStaticPath(rawPathname: string): { blocked: boolean; malformed?: boolean } {
+  let decoded: string;
+  try {
+    decoded = decodeURIComponent(rawPathname);
+  } catch {
+    return { blocked: true, malformed: true };
+  }
+
+  if (decoded.includes('\u0000')) {
+    return { blocked: true };
+  }
+
+  const slashNormalized = decoded.replace(/\\/g, '/');
+  const normalized = path.posix.normalize(slashNormalized.startsWith('/') ? slashNormalized : `/${slashNormalized}`);
+  const lower = normalized.toLowerCase();
+
+  // Block hidden dotfiles/directories (e.g., /.env, /.git/config, /.github/...).
+  const segments = lower.split('/').filter(Boolean);
+  if (segments.some((segment) => segment.startsWith('.'))) {
+    return { blocked: true };
+  }
+
+  // Block source maps and internal/server directories (while allowing bundled /src/assets/*).
+  if (lower.endsWith('.map')) {
+    return { blocked: true };
+  }
+  if (SENSITIVE_ROOT_FILES.has(lower)) {
+    return { blocked: true };
+  }
+  if (lower === '/node_modules' || lower.startsWith('/node_modules/')) {
+    return { blocked: true };
+  }
+  if (lower === '/e2e' || lower.startsWith('/e2e/')) {
+    return { blocked: true };
+  }
+  if ((lower === '/src' || lower.startsWith('/src/')) && !lower.startsWith('/src/assets/')) {
+    return { blocked: true };
+  }
+
+  return { blocked: false };
+}
+
+const STATIC_ASSET_EXTENSION_RE = /\.[a-z0-9]{1,8}$/i;
+
+export function mountStaticAssets(app: express.Express, distPath: string): void {
+  const indexHtmlPath = path.join(distPath, 'index.html');
+
+  app.use((req, res, next) => {
+    const check = isBlockedStaticPath(req.path);
+    if (check.malformed) {
+      res.status(400).json({ error: 'Malformed request path.' });
+      return;
+    }
+    if (check.blocked) {
+      res.status(404).end();
+      return;
+    }
+    next();
+  });
+
+  app.use(
+    express.static(distPath, {
+      dotfiles: 'ignore',
+      index: false,
+      fallthrough: true,
+    }),
+  );
+
+  app.get('*', (req, res) => {
+    const lowerPath = req.path.toLowerCase();
+    // Never fall back to index.html for missing hashed assets or explicit file requests.
+    if (
+      lowerPath.startsWith('/assets/') ||
+      (lowerPath !== '/' && STATIC_ASSET_EXTENSION_RE.test(lowerPath))
+    ) {
+      res.status(404).end();
+      return;
+    }
+    if (!fs.existsSync(indexHtmlPath)) {
+      res.status(503).json({ error: 'Application assets are unavailable.' });
+      return;
+    }
+    res.setHeader('Cache-Control', 'no-cache');
+    res.sendFile(indexHtmlPath);
+  });
 }
 
 export function createApp(options: CreateAppOptions = {}) {
@@ -475,6 +725,8 @@ export function createApp(options: CreateAppOptions = {}) {
     options.requestTimeoutMs ??
     parsePositiveInt(process.env.REQUEST_TIMEOUT_MS, DEFAULT_REQUEST_TIMEOUT_MS);
   const maxConcurrentAnalyses = options.maxConcurrentAnalyses ?? DEFAULT_MAX_CONCURRENT_ANALYSES;
+  const configuredDistPath = options.distPath ?? path.resolve(__dirname, 'dist');
+  const checkDistInProduction = options.checkDistInProduction ?? false;
 
   const allowedOrigins = parseAllowedOrigins({
     appUrl: process.env.APP_URL,
@@ -482,9 +734,50 @@ export function createApp(options: CreateAppOptions = {}) {
     extra: options.allowedOrigins,
   });
 
+  const resolvedTrustProxy =
+    options.trustProxy !== undefined
+      ? typeof options.trustProxy === 'string'
+        ? parseTrustProxy(options.trustProxy, isProduction)
+        : options.trustProxy
+      : parseTrustProxy(process.env.TRUST_PROXY, isProduction);
+
   const app = express();
   app.disable('x-powered-by');
-  app.set('trust proxy', options.trustProxy ?? 1);
+  app.set('trust proxy', resolvedTrustProxy);
+
+  let shuttingDown = false;
+  const shutdownIdleCallbacks = new Set<() => void>();
+  app.locals.isShuttingDown = () => shuttingDown;
+  app.locals.setShuttingDown = (value: boolean) => {
+    shuttingDown = value;
+  };
+  app.locals.onShutdownDrainTick = (cb: () => void) => {
+    shutdownIdleCallbacks.add(cb);
+    return () => {
+      shutdownIdleCallbacks.delete(cb);
+    };
+  };
+
+  // Mark responses with Connection: close and notify shutdown controller when
+  // an in-flight response finishes so keep-alive sockets release cleanly.
+  app.use((_req, res, next) => {
+    if (shuttingDown && !res.headersSent) {
+      res.setHeader('Connection', 'close');
+    }
+    res.once('finish', () => {
+      if (shuttingDown) {
+        if (!res.headersSent) {
+          res.setHeader('Connection', 'close');
+        }
+        setImmediate(() => {
+          for (const cb of shutdownIdleCallbacks) {
+            cb();
+          }
+        });
+      }
+    });
+    next();
+  });
 
   // Secure HTTP response headers; keep frameguard disabled so preview iframes continue to render.
   app.use(
@@ -513,6 +806,40 @@ export function createApp(options: CreateAppOptions = {}) {
         : false,
     }),
   );
+
+  // Minimal liveness and readiness probes registered outside /api rate limiting.
+  // Neither endpoint reveals secrets, environment values, versions, or stack traces.
+  app.all('/health', (req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    if (req.method !== 'GET' && req.method !== 'HEAD') {
+      res.setHeader('Allow', 'GET, HEAD');
+      res.status(405).json({ error: 'Method not allowed.' });
+      return;
+    }
+    res.status(200).json({ status: 'ok' });
+  });
+
+  app.all('/ready', (req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    if (req.method !== 'GET' && req.method !== 'HEAD') {
+      res.setHeader('Allow', 'GET, HEAD');
+      res.status(405).json({ error: 'Method not allowed.' });
+      return;
+    }
+    const configuredKey =
+      options.apiKey !== undefined ? options.apiKey : (process.env.GEMINI_API_KEY ?? '');
+    const hasAnalyzer = Boolean(options.analyzeFn || (configuredKey && configuredKey.trim()));
+    const hasDist =
+      !isProduction ||
+      !checkDistInProduction ||
+      fs.existsSync(path.join(configuredDistPath, 'index.html'));
+
+    if (shuttingDown || !hasAnalyzer || !hasDist) {
+      res.status(503).json({ status: 'not_ready' });
+      return;
+    }
+    res.status(200).json({ status: 'ready' });
+  });
 
   // Prevent caching of sensitive API responses and enforce restrictive origin checks on /api.
   app.use('/api', (req, res, next) => {
@@ -627,6 +954,14 @@ export function createApp(options: CreateAppOptions = {}) {
   app.locals.getActiveAnalyses = () => activeAnalyses;
 
   app.post('/api/analyze', analyzeLimiter, async (req, res) => {
+    if (shuttingDown) {
+      res.setHeader('Connection', 'close');
+      res.status(503).json({
+        error: 'The analysis service is restarting. Please try again shortly.',
+      });
+      return;
+    }
+
     const parsedBody = analyzeRequestSchema.safeParse(req.body);
     if (!parsedBody.success) {
       const firstIssue = parsedBody.error.issues[0];
@@ -831,8 +1166,86 @@ export function createApp(options: CreateAppOptions = {}) {
   return app;
 }
 
+export interface GracefulShutdownController {
+  shutdown: () => Promise<boolean>;
+  isShuttingDown: () => boolean;
+}
+
+/**
+ * Coordinates graceful HTTP server shutdown:
+ * 1. Marks the app as shutting down so /ready immediately returns 503.
+ * 2. Closes idle keep-alive sockets and stops accepting new connections.
+ * 3. Allows active in-flight requests to drain up to timeoutMs before force-closing.
+ * 4. Runs cleanup hooks (e.g., Vite, Redis) once closed.
+ */
+export function createGracefulShutdown(params: {
+  server: http.Server;
+  setShuttingDown: (value: boolean) => void;
+  onDrainTick?: (cb: () => void) => () => void;
+  timeoutMs?: number;
+  onCleanup?: Array<() => Promise<unknown> | unknown>;
+  onComplete?: (forced: boolean) => void;
+}): GracefulShutdownController {
+  const timeoutMs = params.timeoutMs ?? DEFAULT_SHUTDOWN_TIMEOUT_MS;
+  let shuttingDown = false;
+  let promise: Promise<boolean> | null = null;
+
+  const runCleanup = async () => {
+    for (const hook of params.onCleanup ?? []) {
+      await Promise.resolve()
+        .then(() => hook())
+        .catch(() => {});
+    }
+  };
+
+  const shutdown = (): Promise<boolean> => {
+    if (promise) return promise;
+    shuttingDown = true;
+    params.setShuttingDown(true);
+
+    const detachDrainTick = params.onDrainTick?.(() => {
+      params.server.closeIdleConnections?.();
+    });
+
+    promise = new Promise<boolean>((resolve) => {
+      let finished = false;
+      let forced = false;
+
+      const finish = async () => {
+        if (finished) return;
+        finished = true;
+        clearTimeout(forceTimer);
+        detachDrainTick?.();
+        await runCleanup();
+        params.onComplete?.(forced);
+        resolve(forced);
+      };
+
+      const forceTimer = setTimeout(() => {
+        forced = true;
+        params.server.closeAllConnections?.();
+        void finish();
+      }, timeoutMs);
+      forceTimer.unref?.();
+
+      params.server.closeIdleConnections?.();
+      params.server.close(() => {
+        void finish();
+      });
+    });
+
+    return promise;
+  };
+
+  return {
+    shutdown,
+    isShuttingDown: () => shuttingDown,
+  };
+}
+
 async function startServer() {
   const isProduction = process.env.NODE_ENV === 'production';
+  const validatedProdConfig = isProduction ? validateProductionConfig(process.env) : null;
   const rawPort = process.env.PORT?.trim();
   const nginxPort = process.env.NGINX_PORT?.trim();
   const defaultPort = parsePositiveInt(process.env.DEFAULT_APP_PORT, DEFAULT_PORT);
@@ -844,9 +1257,15 @@ async function startServer() {
   const initialPort =
     !rawPort || (!isProduction && isProxyPort) || (nginxPort && rawPort === nginxPort)
       ? defaultPort
-      : parsePositiveInt(rawPort, defaultPort);
+      : (validatedProdConfig?.port ?? parsePositiveInt(rawPort, defaultPort));
   let activePort = initialPort;
   let retriedOnDefaultPort = false;
+
+  const distPath = path.resolve(__dirname, 'dist');
+  if (isProduction && !fs.existsSync(path.join(distPath, 'index.html'))) {
+    throw new Error('Production build missing (dist/index.html not found). Run npm run build first.');
+  }
+
   const storeConfig = resolveRateLimitStoreConfig({
     isProduction,
     redisUrl: process.env.REDIS_URL,
@@ -857,7 +1276,13 @@ async function startServer() {
     await storeConfig.connect();
   }
 
-  const app = createApp({ isProduction, rateLimitStoreConfig: storeConfig });
+  const app = createApp({
+    isProduction,
+    rateLimitStoreConfig: storeConfig,
+    trustProxy: validatedProdConfig?.trustProxy,
+    distPath,
+    checkDistInProduction: isProduction,
+  });
 
   const server = http.createServer(app);
 
@@ -882,40 +1307,35 @@ async function startServer() {
     viteServer = vite;
     app.use(vite.middlewares);
   } else {
-    const distPath = path.resolve(__dirname, 'dist');
-    if (fs.existsSync(distPath)) {
-      app.use(express.static(distPath));
-      app.get('*', (_req, res) => {
-        res.sendFile(path.join(distPath, 'index.html'));
-      });
-    }
+    mountStaticAssets(app, distPath);
   }
 
-  let shuttingDown = false;
-  const shutdown = () => {
-    if (shuttingDown) return;
-    shuttingDown = true;
+  const shutdownTimeoutMs =
+    validatedProdConfig?.shutdownTimeoutMs ??
+    parsePositiveInt(process.env.SHUTDOWN_TIMEOUT_MS, DEFAULT_SHUTDOWN_TIMEOUT_MS);
 
-    const forceTimer = setTimeout(() => {
-      process.exit(0);
-    }, 3000);
-    forceTimer.unref();
+  const graceful = createGracefulShutdown({
+    server,
+    setShuttingDown: (value) => app.locals.setShuttingDown(value),
+    onDrainTick: (cb) => app.locals.onShutdownDrainTick(cb),
+    timeoutMs: shutdownTimeoutMs,
+    onCleanup: [
+      () => viteServer?.close(),
+      () => storeConfig.close?.(),
+    ],
+    onComplete: (forced) => {
+      if (forced) {
+        console.warn('BriefReady shutdown timed out; forced remaining connections closed.');
+      }
+      process.exit(forced ? 1 : 0);
+    },
+  });
 
-    server.closeIdleConnections?.();
-    server.close(async () => {
-      if (viteServer) {
-        await viteServer.close().catch(() => {});
-      }
-      if (storeConfig.close) {
-        await storeConfig.close().catch(() => {});
-      }
-      clearTimeout(forceTimer);
-      process.exit(0);
-    });
-    server.closeAllConnections?.();
+  const handleSignal = () => {
+    void graceful.shutdown();
   };
-  process.once('SIGTERM', shutdown);
-  process.once('SIGINT', shutdown);
+  process.once('SIGTERM', handleSignal);
+  process.once('SIGINT', handleSignal);
 
   server.once('listening', () => {
     console.log(
