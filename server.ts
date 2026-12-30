@@ -2,11 +2,14 @@ import 'dotenv/config';
 import crypto from 'crypto';
 import cors from 'cors';
 import express, { type NextFunction, type Request, type Response } from 'express';
-import { rateLimit } from 'express-rate-limit';
+import { rateLimit, type Store } from 'express-rate-limit';
 import fs from 'fs';
 import helmet from 'helmet';
+import http from 'http';
 import path from 'path';
 import { fileURLToPath } from 'url';
+import { RedisStore } from 'rate-limit-redis';
+import { createClient } from 'redis';
 import { z } from 'zod';
 import { GoogleGenAI } from '@google/genai';
 import { BRIEF_RESPONSE_JSON_SCHEMA, validateAndNormalizeBrief } from './src/lib/briefSchema.ts';
@@ -165,6 +168,7 @@ export function sanitizeForLog(input: unknown, activeSecrets: string[] = []): st
   text = text
     .replace(/AIza[0-9A-Za-z_-]{16,}/g, '[REDACTED_KEY]')
     .replace(/Bearer\s+[A-Za-z0-9._~+/=-]+/gi, 'Bearer [REDACTED]')
+    .replace(/(rediss?:\/\/)[^@\s/]+@/gi, '$1[REDACTED]@')
     .replace(/(api[_-]?key|x-goog-api-key|authorization)["'=:\s]+[^\s"',;]+/gi, '$1=[REDACTED]')
     .replace(/[\r\n]+/g, ' ')
     .trim();
@@ -172,11 +176,112 @@ export function sanitizeForLog(input: unknown, activeSecrets: string[] = []): st
   return text.length > 240 ? `${text.slice(0, 240)}...` : text;
 }
 
-class RequestTimeoutError extends Error {
+export class RequestTimeoutError extends Error {
   constructor(message = 'Analysis request timed out.') {
     super(message);
     this.name = 'RequestTimeoutError';
   }
+}
+
+export class ClientDisconnectedError extends Error {
+  constructor(message = 'Client disconnected before analysis completed.') {
+    super(message);
+    this.name = 'ClientDisconnectedError';
+  }
+}
+
+export interface RateLimitStoreConfig {
+  mode: 'memory' | 'redis' | 'custom';
+  createStore?: (prefix: string) => Store;
+  connect?: () => Promise<void>;
+  close?: () => Promise<void>;
+}
+
+/**
+ * Resolves the rate-limit store configuration.
+ * - Uses an injected store factory when provided (e.g., tests or custom backends).
+ * - Uses Redis when REDIS_URL is configured (safe for multi-instance deployments).
+ * - Fails fast in production when REQUIRE_SHARED_RATE_LIMIT=true without REDIS_URL.
+ * - Falls back to express-rate-limit's in-memory store for local development and single-instance setups.
+ */
+export function resolveRateLimitStoreConfig(params: {
+  isProduction: boolean;
+  redisUrl?: string;
+  requireSharedStore?: boolean;
+  logger?: Pick<Console, 'error' | 'warn'>;
+  rateLimitStoreFactory?: (prefix: string) => Store;
+}): RateLimitStoreConfig {
+  const logger = params.logger ?? console;
+
+  if (params.rateLimitStoreFactory) {
+    return {
+      mode: 'custom',
+      createStore: params.rateLimitStoreFactory,
+    };
+  }
+
+  const trimmedUrl = params.redisUrl?.trim() ?? '';
+  if (trimmedUrl) {
+    let parsed: URL;
+    try {
+      parsed = new URL(trimmedUrl);
+    } catch {
+      throw new Error('REDIS_URL is not a valid URL.');
+    }
+    if (parsed.protocol !== 'redis:' && parsed.protocol !== 'rediss:') {
+      throw new Error('REDIS_URL must use the redis:// or rediss:// scheme.');
+    }
+
+    const client = createClient({
+      url: trimmedUrl,
+      socket: {
+        connectTimeout: 5000,
+        reconnectStrategy: (retries) => {
+          if (retries > 10) {
+            return new Error('Redis reconnect limit exceeded.');
+          }
+          return Math.min(retries * 200, 2000);
+        },
+      },
+    });
+
+    client.on('error', (err) => {
+      logger.error(`Redis rate-limit store error: ${sanitizeForLog(err, [trimmedUrl])}`);
+    });
+
+    return {
+      mode: 'redis',
+      createStore: (prefix: string) =>
+        new RedisStore({
+          sendCommand: (...args: string[]) => client.sendCommand(args),
+          prefix,
+        }),
+      connect: async () => {
+        if (!client.isOpen) {
+          await client.connect();
+        }
+      },
+      close: async () => {
+        if (client.isOpen) {
+          await client.quit();
+        }
+      },
+    };
+  }
+
+  if (params.isProduction && params.requireSharedStore) {
+    throw new Error(
+      'REDIS_URL is required when REQUIRE_SHARED_RATE_LIMIT=true in production.',
+    );
+  }
+
+  if (params.isProduction) {
+    logger.warn(
+      'BriefReady is using an in-memory rate-limit store. Configure REDIS_URL for multi-instance production deployments.',
+    );
+  }
+
+  return { mode: 'memory' };
 }
 
 function getUpstreamErrorCode(err: unknown): number | null {
@@ -208,30 +313,64 @@ function createGeminiClient(apiKey: string, timeoutMs: number): GoogleGenAI {
   });
 }
 
+function sleepWithSignal(ms: number, signal: AbortSignal): Promise<void> {
+  if (signal.aborted) {
+    return Promise.reject(signal.reason ?? new RequestTimeoutError());
+  }
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => {
+      signal.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(signal.reason ?? new RequestTimeoutError());
+    };
+    signal.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
 async function analyzeWithRetry(
   ai: GoogleGenAI,
   requestText: string,
+  signal: AbortSignal,
+  deadlineMs: number,
 ): Promise<string> {
   const maxAttempts = 2;
   let lastError: unknown;
 
   for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    if (signal.aborted) {
+      throw signal.reason ?? new RequestTimeoutError();
+    }
+
+    const remainingMs = deadlineMs - Date.now();
+    if (remainingMs <= 0) {
+      throw new RequestTimeoutError();
+    }
+
     const boundary = `request_${crypto.randomBytes(6).toString('hex')}`;
     try {
-      const interaction = await ai.interactions.create({
-        model: 'gemini-3.5-flash-lite',
-        system_instruction: SYSTEM_INSTRUCTION,
-        input: `Analyze the user project request inside the <${boundary}> tags and return the structured JSON brief:\n\n<${boundary}>\n${requestText}\n</${boundary}>`,
-        store: false,
-        response_format: {
-          type: 'text',
-          mime_type: 'application/json',
-          schema: BRIEF_RESPONSE_JSON_SCHEMA,
+      const interaction = await ai.interactions.create(
+        {
+          model: 'gemini-3.5-flash-lite',
+          system_instruction: SYSTEM_INSTRUCTION,
+          input: `Analyze the user project request inside the <${boundary}> tags and return the structured JSON brief:\n\n<${boundary}>\n${requestText}\n</${boundary}>`,
+          store: false,
+          response_format: {
+            type: 'text',
+            mime_type: 'application/json',
+            schema: BRIEF_RESPONSE_JSON_SCHEMA,
+          },
+          generation_config: {
+            thinking_level: 'minimal',
+          },
         },
-        generation_config: {
-          thinking_level: 'minimal',
+        {
+          timeout_ms: Math.max(100, remainingMs),
+          fetchOptions: { signal },
         },
-      });
+      );
 
       const output = interaction.output_text?.trim();
       if (!output) {
@@ -240,12 +379,15 @@ async function analyzeWithRetry(
       return output;
     } catch (error) {
       lastError = error;
+      if (signal.aborted) {
+        throw signal.reason ?? error;
+      }
       const upstreamCode = getUpstreamErrorCode(error);
       if (upstreamCode === 401 || upstreamCode === 403 || upstreamCode === 429) {
         throw error;
       }
       if (attempt < maxAttempts) {
-        await new Promise((resolve) => setTimeout(resolve, 450 * attempt));
+        await sleepWithSignal(450 * attempt, signal);
       }
     }
   }
@@ -253,16 +395,17 @@ async function analyzeWithRetry(
   throw lastError;
 }
 
-async function withTimeout<T>(promise: Promise<T>, timeoutMs: number): Promise<T> {
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  const timeoutPromise = new Promise<never>((_, reject) => {
-    timer = setTimeout(() => reject(new RequestTimeoutError()), timeoutMs);
-  });
-  try {
-    return await Promise.race([promise, timeoutPromise]);
-  } finally {
-    if (timer) clearTimeout(timer);
+function waitForAbort(signal: AbortSignal): Promise<never> {
+  if (signal.aborted) {
+    return Promise.reject(signal.reason ?? new RequestTimeoutError());
   }
+  return new Promise((_, reject) => {
+    signal.addEventListener(
+      'abort',
+      () => reject(signal.reason ?? new RequestTimeoutError()),
+      { once: true },
+    );
+  });
 }
 
 export interface CreateAppOptions {
@@ -271,11 +414,15 @@ export interface CreateAppOptions {
   allowedOrigins?: string[];
   trustProxy?: boolean | number;
   apiKey?: string | null;
-  analyzeFn?: (requestText: string) => Promise<string>;
+  analyzeFn?: (requestText: string, signal: AbortSignal) => Promise<string>;
   apiRateLimitMax?: number;
   apiRateLimitWindowMs?: number;
   analyzeRateLimitMax?: number;
   analyzeRateLimitWindowMs?: number;
+  rateLimitStoreConfig?: RateLimitStoreConfig;
+  rateLimitStoreFactory?: (prefix: string) => Store;
+  redisUrl?: string;
+  requireSharedRateLimit?: boolean;
   requestTimeoutMs?: number;
   maxConcurrentAnalyses?: number;
   logger?: Pick<Console, 'error' | 'warn'>;
@@ -365,27 +512,46 @@ export function createApp(options: CreateAppOptions = {}) {
 
   app.use('/api', corsMiddleware);
 
+  const storeConfig =
+    options.rateLimitStoreConfig ??
+    resolveRateLimitStoreConfig({
+      isProduction,
+      redisUrl: options.redisUrl ?? process.env.REDIS_URL,
+      requireSharedStore:
+        options.requireSharedRateLimit ?? process.env.REQUIRE_SHARED_RATE_LIMIT === 'true',
+      logger,
+      rateLimitStoreFactory: options.rateLimitStoreFactory,
+    });
+
   const apiLimiter = rateLimit({
+    identifier: 'api-general',
     windowMs: options.apiRateLimitWindowMs ?? DEFAULT_RATE_LIMIT_WINDOW_MS,
     limit:
       options.apiRateLimitMax ??
       parsePositiveInt(process.env.RATE_LIMIT_MAX, DEFAULT_API_RATE_LIMIT_MAX),
     standardHeaders: 'draft-7',
     legacyHeaders: false,
+    passOnStoreError: false,
+    store: storeConfig.createStore?.('rl:api:'),
     message: { error: 'Too many requests. Please wait a moment and try again.' },
   });
 
   const analyzeLimiter = rateLimit({
+    identifier: 'api-analyze',
     windowMs: options.analyzeRateLimitWindowMs ?? DEFAULT_RATE_LIMIT_WINDOW_MS,
     limit:
       options.analyzeRateLimitMax ??
       parsePositiveInt(process.env.ANALYZE_RATE_LIMIT_MAX, DEFAULT_ANALYZE_RATE_LIMIT_MAX),
     standardHeaders: 'draft-7',
     legacyHeaders: false,
+    passOnStoreError: false,
+    store: storeConfig.createStore?.('rl:analyze:'),
     message: {
       error: 'Too many analysis requests. Please wait a moment and try again.',
     },
   });
+
+  app.locals.rateLimitStoreMode = storeConfig.mode;
 
   app.use('/api', apiLimiter);
 
@@ -419,6 +585,7 @@ export function createApp(options: CreateAppOptions = {}) {
   );
 
   let activeAnalyses = 0;
+  app.locals.getActiveAnalyses = () => activeAnalyses;
 
   app.post('/api/analyze', analyzeLimiter, async (req, res) => {
     const parsedBody = analyzeRequestSchema.safeParse(req.body);
@@ -454,15 +621,52 @@ export function createApp(options: CreateAppOptions = {}) {
     }
 
     activeAnalyses += 1;
-    try {
-      const runAnalyze = options.analyzeFn
-        ? () => options.analyzeFn!(rawText)
-        : () => {
-            const ai = createGeminiClient(trimmedKey, Math.max(1000, requestTimeoutMs - 1000));
-            return analyzeWithRetry(ai, rawText);
-          };
+    let slotReleased = false;
+    const releaseSlot = () => {
+      if (!slotReleased) {
+        slotReleased = true;
+        activeAnalyses = Math.max(0, activeAnalyses - 1);
+      }
+    };
 
-      const jsonText = await withTimeout(runAnalyze(), requestTimeoutMs);
+    const abortController = new AbortController();
+    const deadlineMs = Date.now() + requestTimeoutMs;
+    const timeoutTimer = setTimeout(() => {
+      if (!abortController.signal.aborted) {
+        abortController.abort(new RequestTimeoutError());
+      }
+    }, requestTimeoutMs);
+
+    const onResponseClose = () => {
+      if (!res.writableEnded && !abortController.signal.aborted) {
+        abortController.abort(new ClientDisconnectedError());
+      }
+    };
+    res.on('close', onResponseClose);
+
+    try {
+      const analysisPromise = options.analyzeFn
+        ? Promise.resolve().then(() => options.analyzeFn!(rawText, abortController.signal))
+        : Promise.resolve().then(() => {
+            const ai = createGeminiClient(trimmedKey, Math.max(100, requestTimeoutMs));
+            return analyzeWithRetry(ai, rawText, abortController.signal, deadlineMs);
+          });
+
+      // Keep the concurrency slot occupied until the underlying upstream promise actually settles
+      // (released immediately when the upstream call honors AbortSignal).
+      const trackedAnalysis = analysisPromise.finally(releaseSlot);
+
+      // Prevent unhandled rejection when waitForAbort wins the race before trackedAnalysis settles.
+      trackedAnalysis.catch(() => {});
+
+      const jsonText = await Promise.race([
+        trackedAnalysis,
+        waitForAbort(abortController.signal),
+      ]);
+
+      if (res.writableEnded || res.destroyed) {
+        return;
+      }
 
       let parsed: unknown;
       try {
@@ -482,6 +686,14 @@ export function createApp(options: CreateAppOptions = {}) {
 
       res.status(200).json({ brief: validation.brief });
     } catch (err: unknown) {
+      if (err instanceof ClientDisconnectedError || (!res.writableEnded && res.destroyed)) {
+        return;
+      }
+
+      if (res.headersSent || res.writableEnded) {
+        return;
+      }
+
       if (err instanceof RequestTimeoutError) {
         logger.warn('BriefReady analysis request timed out.');
         res.status(504).json({
@@ -512,7 +724,8 @@ export function createApp(options: CreateAppOptions = {}) {
         error: 'An unexpected error occurred while analyzing the request. Please try again.',
       });
     } finally {
-      activeAnalyses -= 1;
+      clearTimeout(timeoutTimer);
+      res.removeListener('close', onResponseClose);
     }
   });
 
@@ -573,12 +786,35 @@ export function createApp(options: CreateAppOptions = {}) {
 async function startServer() {
   const isProduction = process.env.NODE_ENV === 'production';
   const port = parsePositiveInt(process.env.PORT, DEFAULT_PORT);
-  const app = createApp({ isProduction });
+  const storeConfig = resolveRateLimitStoreConfig({
+    isProduction,
+    redisUrl: process.env.REDIS_URL,
+    requireSharedStore: process.env.REQUIRE_SHARED_RATE_LIMIT === 'true',
+  });
+
+  if (storeConfig.connect) {
+    await storeConfig.connect();
+  }
+
+  const app = createApp({ isProduction, rateLimitStoreConfig: storeConfig });
+
+  const server = http.createServer(app);
+
+  // Explicit HTTP timeouts to defend against slowloris and hung connections.
+  server.headersTimeout = 10000;
+  server.keepAliveTimeout = 5000;
+  server.requestTimeout = 35000;
+  server.timeout = 35000;
 
   if (!isProduction) {
     const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
-      server: { middlewareMode: true },
+      server: {
+        middlewareMode: true,
+        hmr: process.env.DISABLE_HMR !== 'true',
+        ws: { server },
+        watch: process.env.DISABLE_HMR === 'true' ? null : {},
+      },
       appType: 'spa',
     });
     app.use(vite.middlewares);
@@ -592,15 +828,22 @@ async function startServer() {
     }
   }
 
-  const server = app.listen(port, '0.0.0.0', () => {
-    console.log(`BriefReady server listening on http://localhost:${port}`);
-  });
+  const shutdown = () => {
+    server.close(async () => {
+      if (storeConfig.close) {
+        await storeConfig.close().catch(() => {});
+      }
+      process.exit(0);
+    });
+  };
+  process.once('SIGTERM', shutdown);
+  process.once('SIGINT', shutdown);
 
-  // Explicit HTTP timeouts to defend against slowloris and hung connections.
-  server.headersTimeout = 10000;
-  server.keepAliveTimeout = 5000;
-  server.requestTimeout = 35000;
-  server.timeout = 35000;
+  server.listen(port, '0.0.0.0', () => {
+    console.log(
+      `BriefReady server listening on http://localhost:${port} (rateLimitStore=${storeConfig.mode})`,
+    );
+  });
 }
 
 const isMainModule =

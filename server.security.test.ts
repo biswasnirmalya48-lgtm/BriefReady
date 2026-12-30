@@ -2,7 +2,13 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
 import type { AddressInfo } from 'node:net';
-import { createApp, sanitizeForLog, type CreateAppOptions } from './server.ts';
+import {
+  createApp,
+  resolveRateLimitStoreConfig,
+  sanitizeForLog,
+  type CreateAppOptions,
+} from './server.ts';
+import type { ClientRateLimitInfo, IncrementResponse, Store } from 'express-rate-limit';
 import { verifyEvidenceQuote } from './src/lib/briefSchema.ts';
 
 const VALID_REQUEST_TEXT =
@@ -40,7 +46,7 @@ const VALID_BRIEF_JSON = JSON.stringify({
 
 async function withServer(
   options: CreateAppOptions,
-  fn: (baseUrl: string) => Promise<void>,
+  fn: (baseUrl: string, app: ReturnType<typeof createApp>) => Promise<void>,
 ): Promise<void> {
   const silentLogger = {
     error: () => {},
@@ -57,7 +63,7 @@ async function withServer(
   const { port } = server.address() as AddressInfo;
   const baseUrl = `http://127.0.0.1:${port}`;
   try {
-    await fn(baseUrl);
+    await fn(baseUrl, app);
   } finally {
     await new Promise<void>((resolve, reject) =>
       server.close((err) => (err ? reject(err) : resolve())),
@@ -419,14 +425,298 @@ test('malformed upstream AI output returns 502 JSON safely', async () => {
   );
 });
 
-test('sanitizeForLog redacts secrets, bearer tokens, and api key headers', () => {
+test('timeout cancels abort-aware upstream call and releases concurrency slot immediately', async () => {
+  let upstreamAborted = false;
+
+  await withServer(
+    {
+      requestTimeoutMs: 50,
+      maxConcurrentAnalyses: 1,
+      analyzeFn: async (_text, signal) =>
+        new Promise<string>((resolve, reject) => {
+          const timer = setTimeout(() => resolve(VALID_BRIEF_JSON), 300);
+          signal.addEventListener(
+            'abort',
+            () => {
+              upstreamAborted = true;
+              clearTimeout(timer);
+              reject(signal.reason ?? new Error('aborted'));
+            },
+            { once: true },
+          );
+        }),
+    },
+    async (baseUrl, app) => {
+      const res = await fetch(`${baseUrl}/api/analyze`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json; charset=utf-8' },
+        body: JSON.stringify({ text: VALID_REQUEST_TEXT }),
+      });
+      assert.equal(res.status, 504);
+      assert.equal(upstreamAborted, true);
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      assert.equal(app.locals.getActiveAnalyses(), 0);
+    },
+  );
+});
+
+test('non-cancellable timed-out upstream keeps slot occupied until settlement', async () => {
+  let releaseUpstream!: () => void;
+  const gate = new Promise<void>((resolve) => {
+    releaseUpstream = resolve;
+  });
+
+  await withServer(
+    {
+      requestTimeoutMs: 50,
+      maxConcurrentAnalyses: 1,
+      analyzeFn: async () => {
+        await gate;
+        return VALID_BRIEF_JSON;
+      },
+    },
+    async (baseUrl, app) => {
+      const res = await fetch(`${baseUrl}/api/analyze`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ text: VALID_REQUEST_TEXT }),
+      });
+      assert.equal(res.status, 504);
+      assert.equal(app.locals.getActiveAnalyses(), 1);
+
+      const busyRes = await fetch(`${baseUrl}/api/analyze`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ text: VALID_REQUEST_TEXT }),
+      });
+      assert.equal(busyRes.status, 503);
+
+      releaseUpstream();
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      assert.equal(app.locals.getActiveAnalyses(), 0);
+    },
+  );
+});
+
+test('client disconnect aborts upstream analysis and releases concurrency slot', async () => {
+  let started!: () => void;
+  const startedPromise = new Promise<void>((resolve) => {
+    started = resolve;
+  });
+  let aborted = false;
+
+  await withServer(
+    {
+      requestTimeoutMs: 5000,
+      maxConcurrentAnalyses: 1,
+      analyzeFn: async (_text, signal) =>
+        new Promise<string>((resolve, reject) => {
+          started();
+          const timer = setTimeout(() => resolve(VALID_BRIEF_JSON), 2000);
+          signal.addEventListener(
+            'abort',
+            () => {
+              aborted = true;
+              clearTimeout(timer);
+              reject(signal.reason ?? new Error('aborted'));
+            },
+            { once: true },
+          );
+        }),
+    },
+    async (baseUrl, app) => {
+      const url = new URL('/api/analyze', baseUrl);
+      const req = http.request({
+        hostname: url.hostname,
+        port: url.port,
+        path: url.pathname,
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+      });
+      req.on('error', () => {});
+      req.write(JSON.stringify({ text: VALID_REQUEST_TEXT }));
+      req.end();
+
+      await startedPromise;
+      assert.equal(app.locals.getActiveAnalyses(), 1);
+
+      req.destroy();
+      await new Promise((resolve) => setTimeout(resolve, 35));
+
+      assert.equal(aborted, true);
+      assert.equal(app.locals.getActiveAnalyses(), 0);
+    },
+  );
+});
+
+test('rate-limit store configuration handles dev, production, invalid URL, and Redis URL', async () => {
+  const warnings: string[] = [];
+  const logger = {
+    warn: (msg: unknown) => warnings.push(String(msg)),
+    error: () => {},
+  };
+
+  // Local dev defaults to memory without warning
+  const devCfg = resolveRateLimitStoreConfig({ isProduction: false, logger });
+  assert.equal(devCfg.mode, 'memory');
+  assert.equal(warnings.length, 0);
+
+  // Production without REQUIRE_SHARED_RATE_LIMIT warns and falls back to memory
+  const prodMemCfg = resolveRateLimitStoreConfig({
+    isProduction: true,
+    requireSharedStore: false,
+    logger,
+  });
+  assert.equal(prodMemCfg.mode, 'memory');
+  assert.equal(warnings.length, 1);
+
+  // Production with REQUIRE_SHARED_RATE_LIMIT=true fails fast without REDIS_URL
+  assert.throws(
+    () =>
+      resolveRateLimitStoreConfig({
+        isProduction: true,
+        requireSharedStore: true,
+        logger,
+      }),
+    /REDIS_URL is required/,
+  );
+
+  // Invalid URL and wrong scheme rejected
+  assert.throws(
+    () => resolveRateLimitStoreConfig({ isProduction: true, redisUrl: 'not-a-url', logger }),
+    /not a valid URL/,
+  );
+  assert.throws(
+    () =>
+      resolveRateLimitStoreConfig({
+        isProduction: true,
+        redisUrl: 'https://user:secret@example.com:6379',
+        logger,
+      }),
+    /redis:\/\/ or rediss:\/\//,
+  );
+
+  // Valid Redis URL configures RedisStore mode without opening a connection until connect()
+  const redisCfg = resolveRateLimitStoreConfig({
+    isProduction: true,
+    redisUrl: 'redis://user:pass@127.0.0.1:6379',
+    logger,
+  });
+  assert.equal(redisCfg.mode, 'redis');
+  assert.equal(typeof redisCfg.createStore, 'function');
+  assert.equal(typeof redisCfg.connect, 'function');
+  assert.equal(typeof redisCfg.close, 'function');
+});
+
+test('shared rate-limit store enforces limits consistently across multiple app instances', async () => {
+  const buckets = new Map<string, { hits: number; resetTime: Date }>();
+
+  const createSharedStore = (prefix: string): Store => {
+    let windowMs = 60000;
+    return {
+      prefix,
+      init(options) {
+        windowMs = options.windowMs;
+      },
+      async increment(key: string): Promise<IncrementResponse> {
+        const fullKey = `${prefix}${key}`;
+        const existing = buckets.get(fullKey);
+        if (!existing || existing.resetTime.getTime() <= Date.now()) {
+          const entry = { hits: 1, resetTime: new Date(Date.now() + windowMs) };
+          buckets.set(fullKey, entry);
+          return { totalHits: entry.hits, resetTime: entry.resetTime };
+        }
+        existing.hits += 1;
+        return { totalHits: existing.hits, resetTime: existing.resetTime };
+      },
+      async decrement(key: string): Promise<void> {
+        const fullKey = `${prefix}${key}`;
+        const existing = buckets.get(fullKey);
+        if (existing && existing.hits > 0) existing.hits -= 1;
+      },
+      async resetKey(key: string): Promise<void> {
+        buckets.delete(`${prefix}${key}`);
+      },
+      async get(key: string): Promise<ClientRateLimitInfo | undefined> {
+        const existing = buckets.get(`${prefix}${key}`);
+        if (!existing) return undefined;
+        return { totalHits: existing.hits, resetTime: existing.resetTime };
+      },
+    };
+  };
+
+  await withServer(
+    {
+      apiRateLimitMax: 20,
+      analyzeRateLimitMax: 2,
+      analyzeRateLimitWindowMs: 60000,
+      rateLimitStoreFactory: createSharedStore,
+      analyzeFn: async () => VALID_BRIEF_JSON,
+    },
+    async (baseUrlA, appA) => {
+      assert.equal(appA.locals.rateLimitStoreMode, 'custom');
+
+      await withServer(
+        {
+          apiRateLimitMax: 20,
+          analyzeRateLimitMax: 2,
+          analyzeRateLimitWindowMs: 60000,
+          rateLimitStoreFactory: createSharedStore,
+          analyzeFn: async () => VALID_BRIEF_JSON,
+        },
+        async (baseUrlB, appB) => {
+          assert.equal(appB.locals.rateLimitStoreMode, 'custom');
+
+          const r1 = await fetch(`${baseUrlA}/api/analyze`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ text: VALID_REQUEST_TEXT }),
+          });
+          const r2 = await fetch(`${baseUrlB}/api/analyze`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ text: VALID_REQUEST_TEXT }),
+          });
+          const r3 = await fetch(`${baseUrlA}/api/analyze`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ text: VALID_REQUEST_TEXT }),
+          });
+
+          assert.equal(r1.status, 200);
+          assert.equal(r2.status, 200);
+          assert.equal(r3.status, 429);
+        },
+      );
+    },
+  );
+});
+
+test('malformed JSON with trailing bytes returns 400 JSON safely', async () => {
+  await withServer({ analyzeFn: async () => VALID_BRIEF_JSON }, async (baseUrl) => {
+    const res = await fetch(`${baseUrl}/api/analyze`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json; charset=utf-8' },
+      body: `{"text":"${VALID_REQUEST_TEXT}"} trailing`,
+    });
+    assert.equal(res.status, 400);
+    const data = (await res.json()) as { error?: string };
+    assert.equal(data.error, 'Invalid JSON request body.');
+  });
+});
+
+test('sanitizeForLog redacts secrets, bearer tokens, redis URLs, and api key headers', () => {
   const out = sanitizeForLog(
-    new Error('Failed with AIzaSyAbCdEfGhIjKlMnOpQrStUvWxYz123 Bearer eyJhbGciOiJIUzI1NiJ9 api_key=my_secret_123'),
+    new Error(
+      'Failed with AIzaSyAbCdEfGhIjKlMnOpQrStUvWxYz123 Bearer eyJhbGciOiJIUzI1NiJ9 rediss://default:superpass@redis.internal:6380 api_key=my_secret_123',
+    ),
     ['my_secret_123'],
   );
   assert.doesNotMatch(out, /AIzaSyAbCdEfGhIjKlMnOpQrStUvWxYz123/);
   assert.doesNotMatch(out, /eyJhbGciOiJIUzI1NiJ9/);
+  assert.doesNotMatch(out, /superpass/);
   assert.doesNotMatch(out, /my_secret_123/);
+  assert.match(out, /rediss:\/\/\[REDACTED\]@/);
   assert.match(out, /\[REDACTED/);
 });
 
