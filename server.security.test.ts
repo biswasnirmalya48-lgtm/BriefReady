@@ -269,6 +269,40 @@ test('enforces restrictive CORS origins and rejects disallowed origins', async (
         body: JSON.stringify({ text: VALID_REQUEST_TEXT }),
       });
       assert.equal(sameOriginRes.status, 200);
+
+      // Behind a trusted proxy (default trustProxy: 1), X-Forwarded-Host matches same-origin
+      const proxiedRes = await fetch(`${baseUrl}/api/analyze`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Origin: 'https://proxy.example.com',
+          'X-Forwarded-Host': 'proxy.example.com',
+        },
+        body: JSON.stringify({ text: VALID_REQUEST_TEXT }),
+      });
+      assert.equal(proxiedRes.status, 200);
+    },
+  );
+
+  // When trustProxy is false (direct exposure), spoofed X-Forwarded-Host must be ignored
+  await withServer(
+    {
+      trustProxy: false,
+      allowedOrigins: ['https://approved.example.com'],
+      analyzeFn: async () => VALID_BRIEF_JSON,
+    },
+    async (baseUrl) => {
+      const spoofedRes = await fetch(`${baseUrl}/api/analyze`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Origin: 'https://attacker.example.net',
+          'X-Forwarded-Host': 'attacker.example.net',
+        },
+        body: JSON.stringify({ text: VALID_REQUEST_TEXT }),
+      });
+      assert.equal(spoofedRes.status, 403);
+      assert.equal(spoofedRes.headers.get('access-control-allow-origin'), null);
     },
   );
 });

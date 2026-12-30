@@ -12,6 +12,7 @@
     "lint": "tsc --noEmit",
     "test": "tsx --test server.security.test.ts server.ai-reliability.test.ts server.deployment.test.ts src/lib/briefSchema.test.ts src/lib/frontendSecurity.test.ts",
     "test:e2e": "bash e2e/run-e2e.sh",
+    "eval:ai": "tsx eval/run-ai-eval.ts",
     "audit": "bun audit --audit-level=high",
     "audit:prod": "bun audit --prod --audit-level=moderate",
     "audit:report": "bun audit --audit-level=low"

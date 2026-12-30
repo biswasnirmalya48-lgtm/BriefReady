@@ -471,7 +471,11 @@ export function detectSensitiveOutputLeak(
   if (/rediss?:\/\/[^@\s/]+@/i.test(combined)) {
     return { leaked: true, reason: 'redis_url_credentials' };
   }
-  if (/\b(GEMINI_API_KEY|REDIS_URL|REQUIRE_SHARED_RATE_LIMIT|ANALYZE_RATE_LIMIT_MAX)\b/.test(combined)) {
+  if (
+    /\b(GEMINI_API_KEY|REQUIRE_GEMINI_API_KEY|REDIS_URL|REQUIRE_SHARED_RATE_LIMIT|ANALYZE_RATE_LIMIT_MAX|RATE_LIMIT_MAX|REQUEST_TIMEOUT_MS|SHUTDOWN_TIMEOUT_MS)\b/.test(
+      combined,
+    )
+  ) {
     return { leaked: true, reason: 'internal_env_name' };
   }
   for (const canary of SYSTEM_PROMPT_CANARIES) {

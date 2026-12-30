@@ -283,7 +283,9 @@ export function parseAllowedOrigins(env: {
 }
 
 function getRequestHost(req: Request): string | null {
-  const forwarded = req.headers['x-forwarded-host'];
+  const trustProxy = req.app?.get?.('trust proxy');
+  const trustProxyEnabled = Boolean(trustProxy) && trustProxy !== 0 && trustProxy !== 'false';
+  const forwarded = trustProxyEnabled ? req.headers['x-forwarded-host'] : undefined;
   const rawHost = Array.isArray(forwarded) ? forwarded[0] : forwarded || req.headers.host;
   if (!rawHost || typeof rawHost !== 'string') return null;
   const firstHost = rawHost.split(',')[0]?.trim().toLowerCase();

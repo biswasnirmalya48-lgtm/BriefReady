@@ -381,7 +381,8 @@ test('handles very long text, max brief count, and PDF sanitization/pagination s
     ],
   });
 
-  const cleanText = sanitizePdfText('“Hello” — café\u202E\u200B 🚀 <script>', 200, false);
+  const cleanText = sanitizePdfText('“Hello” — café\u00AD\u202E\u200B 🚀 <script>', 200, false);
+  assert.ok(!cleanText.includes('\u00AD'));
   assert.ok(!cleanText.includes('\u202E'));
   assert.ok(!cleanText.includes('\u200B'));
   assert.match(cleanText, /"Hello" - café/);

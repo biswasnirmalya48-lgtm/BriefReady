@@ -64,8 +64,14 @@ export function sanitizePdfText(
 
     const code = ch.codePointAt(0) ?? 0;
 
-    // Strip zero-width joiners/spaces and BOM
-    if (code === 0x200b || code === 0x200c || code === 0x200d || code === 0xfeff) {
+    // Strip zero-width joiners/spaces, BOM, and Latin-1 soft hyphen (U+00AD)
+    if (
+      code === 0x00ad ||
+      code === 0x200b ||
+      code === 0x200c ||
+      code === 0x200d ||
+      code === 0xfeff
+    ) {
       continue;
     }
 
