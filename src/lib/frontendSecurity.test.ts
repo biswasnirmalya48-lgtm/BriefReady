@@ -291,6 +291,8 @@ test('normalizeStoredBrief sanitizes missing, malformed, unknown, and control-ch
   assert.equal(normalized.questions.length, 1);
   assert.equal(normalized.questions[0].priority, 'medium');
   assert.equal(normalized.questions[0].resolved, false);
+
+  assert.equal(normalizeStoredBrief({ id: 'bad-title', title: 9999, requirements: 'nope' }), null);
 });
 
 test('deduplicates duplicate brief IDs and duplicate nested item IDs on load and generation', () => {

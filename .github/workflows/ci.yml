@@ -40,3 +40,66 @@ jobs:
 
       - name: Production build
         run: npm run build
+
+  e2e:
+    name: End-to-End Browser Tests
+    runs-on: ubuntu-latest
+    needs: verify
+    timeout-minutes: 20
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Set up Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.5
+
+      - name: Install dependencies (frozen lockfile)
+        run: bun install --frozen-lockfile
+
+      - name: Production build
+        run: npm run build
+
+      - name: Install Playwright CLI and Chromium
+        run: |
+          npm install -g @playwright/cli@0.1.22
+          playwright-cli install-browser chromium
+
+      - name: Run E2E suite against production server (mocked AI, no API key)
+        env:
+          NODE_ENV: production
+          PORT: '3000'
+          E2E_BASE_URL: http://127.0.0.1:3000
+        run: |
+          npx tsx server.ts > /tmp/briefready-e2e-server.log 2>&1 &
+          SERVER_PID=$!
+          trap 'kill "${SERVER_PID}" >/dev/null 2>&1 || true' EXIT
+
+          for i in $(seq 1 30); do
+            if curl -fsS http://127.0.0.1:3000/ >/dev/null 2>&1; then
+              break
+            fi
+            sleep 1
+          done
+          curl -fsS http://127.0.0.1:3000/ >/dev/null
+
+          npm run test:e2e
+
+      - name: Upload E2E artifacts on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: briefready-e2e-artifacts
+          path: |
+            .playwright-cli/e2e/
+            .playwright-cli/traces/
+            /tmp/briefready-e2e-server.log
+          if-no-files-found: ignore
+          retention-days: 7

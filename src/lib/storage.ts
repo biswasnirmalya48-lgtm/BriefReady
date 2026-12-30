@@ -82,7 +82,7 @@ const storedQuestionSchema = z
 const storedBriefEnvelopeSchema = z
   .object({
     id: z.string(),
-    title: z.unknown(),
+    title: z.string().nullable().optional(),
     summary: z.unknown().optional(),
     sourceText: z.unknown().optional(),
     requirements: z.unknown().optional(),
