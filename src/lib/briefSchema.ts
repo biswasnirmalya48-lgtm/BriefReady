@@ -9,6 +9,10 @@ import type {
   RequirementStatus,
 } from '../types/brief';
 
+// Disable Zod v4 eval/JIT feature probing so strict production CSP (script-src 'self')
+// reports zero violations in real browsers.
+z.config({ jitless: true });
+
 const PRIORITY_RANK: Record<QuestionPriority, number> = {
   high: 0,
   medium: 1,

@@ -38,7 +38,9 @@ function sanitizeUiErrorMessage(raw: unknown, fallback: string): string {
   const cleaned = stripControlChars(raw, false).trim().slice(0, 220);
   if (!cleaned) return fallback;
   if (
-    /AIza[0-9A-Za-z_-]{10,}|GEMINI_API_KEY|REDIS_URL|stack\s*trace|\bat\s+\S+\s+\(/i.test(cleaned)
+    /AIza[0-9A-Za-z_-]{10,}|\b[A-Z][A-Z0-9_]{2,}_(API_KEY|SECRET|TOKEN|URL)\b|stack\s*trace|\bat\s+\S+\s+\(/i.test(
+      cleaned,
+    )
   ) {
     return fallback;
   }

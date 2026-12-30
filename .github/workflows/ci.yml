@@ -67,28 +67,44 @@ jobs:
       - name: Production build
         run: npm run build
 
-      - name: Install Playwright CLI and Chromium
+      - name: Install Playwright CLI and Chromium (with Linux dependencies)
         run: |
           npm install -g @playwright/cli@0.1.22
-          playwright-cli install-browser chromium
+          playwright-cli install-browser chromium --with-deps
 
       - name: Run E2E suite against production server (mocked AI, no API key)
         env:
           NODE_ENV: production
           PORT: '3000'
+          REDIS_URL: ''
+          REQUIRE_SHARED_RATE_LIMIT: 'false'
           E2E_BASE_URL: http://127.0.0.1:3000
         run: |
-          npx tsx server.ts > /tmp/briefready-e2e-server.log 2>&1 &
+          ./node_modules/.bin/tsx server.ts > /tmp/briefready-e2e-server.log 2>&1 &
           SERVER_PID=$!
-          trap 'kill "${SERVER_PID}" >/dev/null 2>&1 || true' EXIT
+          cleanup() {
+            playwright-cli kill-all >/dev/null 2>&1 || true
+            kill "${SERVER_PID}" >/dev/null 2>&1 || true
+            wait "${SERVER_PID}" 2>/dev/null || true
+          }
+          trap cleanup EXIT
 
+          READY=0
           for i in $(seq 1 30); do
-            if curl -fsS http://127.0.0.1:3000/ >/dev/null 2>&1; then
+            HOME_CODE="$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:3000/ || true)"
+            API_CODE="$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:3000/api/does-not-exist || true)"
+            if [ "${HOME_CODE}" = "200" ] && [ "${API_CODE}" = "404" ]; then
+              READY=1
               break
             fi
             sleep 1
           done
-          curl -fsS http://127.0.0.1:3000/ >/dev/null
+
+          if [ "${READY}" -ne 1 ]; then
+            echo "BriefReady server failed readiness check." >&2
+            cat /tmp/briefready-e2e-server.log >&2 || true
+            exit 1
+          fi
 
           npm run test:e2e
 

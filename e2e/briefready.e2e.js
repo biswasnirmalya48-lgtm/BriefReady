@@ -139,10 +139,21 @@ async (page) => {
     };
   };
 
-  // Track uncaught runtime exceptions across the whole session.
+  // Track uncaught runtime exceptions and CSP violations across the whole session.
   const pageErrors = [];
+  const cspViolations = [];
   const onPageError = (err) => pageErrors.push(err?.message || String(err));
   page.on('pageerror', onPageError);
+
+  const installCspListener = async () => {
+    await page.addInitScript(() => {
+      window.__cspViolations = window.__cspViolations || [];
+      document.addEventListener('securitypolicyviolation', (e) => {
+        window.__cspViolations.push(`${e.violatedDirective}: ${e.blockedURI}`);
+      });
+    });
+  };
+  await installCspListener();
 
   // Track every real response observed on /api/* during tests that hit the backend.
   const apiHeadersObserved = [];
@@ -464,10 +475,19 @@ async (page) => {
       await resetApp();
       const requestText = 'Need a landing page for our SaaS launch with pricing tiers and FAQ section.';
       let requestCount = 0;
+      let releaseAnalysis = null;
+      const inFlightGate = new Promise((resolve) => {
+        releaseAnalysis = resolve;
+      });
+      let notifyStarted = null;
+      const requestStarted = new Promise((resolve) => {
+        notifyStarted = resolve;
+      });
 
       await page.route('**/api/analyze', async (route) => {
         requestCount += 1;
-        await new Promise((resolve) => setTimeout(resolve, 350));
+        notifyStarted();
+        await inFlightGate;
         await route.fulfill({
           status: 200,
           contentType: 'application/json',
@@ -477,14 +497,18 @@ async (page) => {
 
       await page.getByLabel('Client message, email, or note').fill(requestText);
       await page.getByRole('button', { name: 'Analyze Request' }).click();
+      await requestStarted;
 
-      // Immediately transitions to analyzing state and hides submit button
+      // Immediately transitions to analyzing state and hides submit button while request is open
       await page.getByRole('heading', { name: 'Drafting your brief...' }).waitFor({ state: 'visible' });
       assertEqual(
         await page.getByRole('button', { name: 'Analyze Request' }).count(),
         0,
         'Submit button must be hidden while analysis is running',
       );
+
+      // Release the mocked response deterministically (no arbitrary timer)
+      releaseAnalysis();
 
       // Wait for completion
       await page.getByLabel('Brief title').waitFor({ state: 'visible' });
@@ -766,12 +790,17 @@ async (page) => {
         /AIza[0-9A-Za-z_-]{16,}|GEMINI_API_KEY|REDIS_URL|at\s+\S+\s+\(/,
         'Real /api/does-not-exist response must never leak keys or stack traces',
       );
+      assert(backendCheck.scriptCount >= 1, 'Expected at least one loaded script bundle to scan');
       assertEqual(
         backendCheck.bundleMatches.length,
         0,
         `Frontend JS bundles must not contain secrets or API key env names: ${backendCheck.bundleMatches.join(', ')}`,
       );
       assertEqual(backendCheck.storageHasSecret, false, 'Browser storage must never contain API keys or secrets');
+
+      const recordedCsp = await page.evaluate(() => Array.isArray(window.__cspViolations) ? window.__cspViolations : []);
+      for (const v of recordedCsp) cspViolations.push(v);
+      assertEqual(cspViolations.length, 0, `Unexpected CSP violations: ${cspViolations.join('; ')}`);
     });
   } finally {
     page.off('pageerror', onPageError);
@@ -787,6 +816,7 @@ async (page) => {
     passed,
     failed,
     pageErrors,
+    cspViolations,
     apiHeadersObserved,
     results,
   };
