@@ -581,7 +581,31 @@ test('rate-limit store configuration handles dev, production, invalid URL, and R
     /REDIS_URL is required/,
   );
 
-  // Invalid URL and wrong scheme rejected
+  // Non-production falls back to memory with a warning on placeholder/invalid REDIS_URL
+  const devInvalidWarnings: string[] = [];
+  const devInvalidLogger = {
+    warn: (msg: unknown) => devInvalidWarnings.push(String(msg)),
+    error: () => {},
+  };
+  const devInvalidCfg = resolveRateLimitStoreConfig({
+    isProduction: false,
+    requireSharedStore: true,
+    redisUrl: 'not-a-url',
+    logger: devInvalidLogger,
+  });
+  assert.equal(devInvalidCfg.mode, 'memory');
+  assert.equal(devInvalidWarnings.length, 1);
+
+  const devWrongSchemeCfg = resolveRateLimitStoreConfig({
+    isProduction: false,
+    requireSharedStore: true,
+    redisUrl: 'https://example.com:6379',
+    logger: devInvalidLogger,
+  });
+  assert.equal(devWrongSchemeCfg.mode, 'memory');
+  assert.equal(devInvalidWarnings.length, 2);
+
+  // Invalid URL and wrong scheme rejected in production
   assert.throws(
     () => resolveRateLimitStoreConfig({ isProduction: true, redisUrl: 'not-a-url', logger }),
     /not a valid URL/,
