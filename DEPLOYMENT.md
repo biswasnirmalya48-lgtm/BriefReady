@@ -42,6 +42,22 @@ Copy `.env.example` as a reference and configure variables in your hosting platf
 | `REDIS_URL` | `""` | Optional `redis://` or `rediss://` URL for shared rate limiting across multiple instances. Invalid URLs or schemes fail startup in production. |
 | `REQUIRE_SHARED_RATE_LIMIT` | `"false"` | `"true"` or `"false"`. Set to `"true"` in multi-instance production to fail startup if `REDIS_URL` is absent. |
 
+### Email Assistant (optional — Gmail / Outlook)
+
+The client email assistant is optional. Leave these empty to disable it. See [`EMAIL_ASSISTANT.md`](EMAIL_ASSISTANT.md) for Google Cloud and Microsoft Entra setup, redirect URIs, and Vercel notes.
+
+| Variable | Required | Description |
+| --- | --- | --- |
+| `EMAIL_TOKEN_SECRET` | When Gmail or Outlook is configured | Random secret, 32+ characters. Encrypts OAuth state and provider token cookies (AES-256-GCM). Generate with `openssl rand -base64 48`. |
+| `GOOGLE_CLIENT_ID` | For Gmail | Google OAuth Web client ID. |
+| `GOOGLE_CLIENT_SECRET` | For Gmail | Google OAuth Web client secret. |
+| `MICROSOFT_CLIENT_ID` | For Outlook | Microsoft Entra application (client) ID. |
+| `MICROSOFT_CLIENT_SECRET` | For Outlook | Microsoft Entra client secret value. |
+| `MICROSOFT_TENANT_ID` | Optional | `common` (default), `organizations`, `consumers`, or a tenant GUID. |
+| `APP_URL` | Recommended | Public base URL used to build OAuth redirect URLs (`<APP_URL>/api/email/<provider>/callback`). |
+
+Production startup fails fast (without echoing secret values) when a provider has only an ID or only a secret, or when `EMAIL_TOKEN_SECRET` is shorter than 32 characters. No database or Redis is needed: OAuth state, tokens, and the duplicate-send log are stored in encrypted HttpOnly cookies.
+
 > **Development-only settings:** `DISABLE_HMR` and Vite middleware are never loaded when `NODE_ENV=production`. If `dist/index.html` is missing when `NODE_ENV=production`, startup fails immediately.
 
 ---
@@ -151,3 +167,17 @@ Because BriefReady has no server-side database or schema migrations, rollbacks a
 3. Restart the service cleanly (`SIGTERM` drains active requests within `SHUTDOWN_TIMEOUT_MS`).
 4. Confirm `GET /health` returns `200`, `GET /ready` returns `200`, and `GET /` serves the previous hashed asset bundle (`Cache-Control: no-cache` on `index.html` ensures returning browsers fetch the updated bundle immediately).
 5. If an incident involved an exposed `GEMINI_API_KEY`, rotate the key in your provider console, update `GEMINI_API_KEY` in the host secret manager, and restart the server.
+
+---
+
+## 9. Deploying to Vercel (with the Email Assistant)
+
+The repository ships `vercel.json`, `api-src/index.ts`, `scripts/build-api.mjs`, and the prebuilt `api/index.js`.
+
+1. Project Settings → Environment Variables (Production): add `GEMINI_API_KEY`, `APP_URL=https://<your-domain>`, and the email assistant variables from section 2.
+2. Register the exact redirect URIs with Google and Microsoft: `https://<your-domain>/api/email/gmail/callback` and `https://<your-domain>/api/email/outlook/callback`.
+3. Push to `main` (the Vercel project is connected to the GitHub repository), or run `npm run build && npm run build:api` locally before `vercel --prod`.
+4. After any server-side code change, run `npm run build:api` and commit `api/index.js` so git-triggered deploys include the new backend.
+5. Verify: `GET /api/email/status` reports the configured providers, then connect an account from the **Email** tab.
+
+Email assistant functions use a 25-second AI timeout to stay inside the Vercel Hobby 60-second function limit. See [`EMAIL_ASSISTANT.md`](EMAIL_ASSISTANT.md) section 6 for details.

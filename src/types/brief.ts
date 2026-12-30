@@ -41,5 +41,5 @@ export interface ProjectBrief {
   updatedAt: string;
 }
 
-export type AppView = 'workspace' | 'saved' | 'how-it-works';
+export type AppView = 'workspace' | 'saved' | 'how-it-works' | 'email';
 export type WorkbenchTab = 'requirements' | 'deliverables' | 'questions';

@@ -1,6 +1,6 @@
 {
   "name": "BriefReady",
-  "description": "Turn pasted project requests into structured, evidence-backed briefs with confirmed details, unclear gaps, missing items, deliverables, and client questions.",
+  "description": "Turn client requests into evidence-backed project briefs, and compare Gmail or Outlook conversations against them with Gemini. Draft replies, then send only after you confirm.",
   "requestFramePermissions": [],
   "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
 }

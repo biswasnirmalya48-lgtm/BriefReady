@@ -1,7 +1,10 @@
 {
-  "name": "react-example",
+  "name": "briefready",
   "private": true,
-  "version": "0.0.0",
+  "version": "0.1.0",
+  "description": "Turn client requests into evidence-backed project briefs, with an optional Gmail and Outlook assistant that drafts replies only after explicit confirmation.",
+  "license": "MIT",
+  "author": "Nirmalya Biswas",
   "type": "module",
   "scripts": {
     "dev": "tsx server.ts",
@@ -11,7 +14,7 @@
     "preview": "vite preview",
     "clean": "rm -rf dist server.js",
     "lint": "tsc --noEmit",
-    "test": "tsx --test server.security.test.ts server.ai-reliability.test.ts server.deployment.test.ts src/lib/briefSchema.test.ts src/lib/frontendSecurity.test.ts",
+    "test": "tsx --test server.security.test.ts server.ai-reliability.test.ts server.deployment.test.ts server.email.test.ts src/lib/briefSchema.test.ts src/lib/frontendSecurity.test.ts",
     "test:e2e": "bash e2e/run-e2e.sh",
     "eval:ai": "tsx eval/run-ai-eval.ts",
     "audit": "bun audit --audit-level=high",

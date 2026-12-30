@@ -17,6 +17,10 @@ import {
   detectSensitiveOutputLeak,
   validateAndNormalizeBrief,
 } from './src/lib/briefSchema.ts';
+import { readEmailConfig, validateEmailConfigEnv, type EmailConfig } from './email/config.ts';
+import { createGeminiGenerate, type AiGenerate } from './email/ai.ts';
+import { createEmailRouter } from './email/routes.ts';
+import type { FetchLike } from './email/types.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -221,6 +225,11 @@ export function validateProductionConfig(
     }
   } else if (requireShared === 'true') {
     throw new Error('REDIS_URL is required when REQUIRE_SHARED_RATE_LIMIT=true in production.');
+  }
+
+  const emailConfigErrors = validateEmailConfigEnv(env);
+  if (emailConfigErrors.length > 0) {
+    throw new Error(`Email assistant configuration is invalid: ${emailConfigErrors.join(' ')}`);
   }
 
   const requireGeminiKey = env.REQUIRE_GEMINI_API_KEY?.trim();
@@ -616,6 +625,14 @@ export interface CreateAppOptions {
   distPath?: string;
   checkDistInProduction?: boolean;
   logger?: Pick<Console, 'error' | 'warn'>;
+  /** Email assistant configuration. When omitted it is read from the environment. */
+  emailConfig?: EmailConfig | null;
+  /** Injectable fetch for the email providers (tests). */
+  emailFetch?: FetchLike;
+  /** Injectable AI generator for email analysis and reply drafting (tests). */
+  emailGenerate?: AiGenerate | null;
+  /** Injectable clock for email token expiry and send log (tests). */
+  emailNow?: () => number;
 }
 
 const SENSITIVE_ROOT_FILES = new Set([
@@ -1113,6 +1130,43 @@ export function createApp(options: CreateAppOptions = {}) {
       res.removeListener('close', onResponseClose);
     }
   });
+
+  // Client email assistant: Gmail / Outlook OAuth, conversation reading, AI analysis,
+  // reply drafting, and explicitly confirmed sending. Stateless (encrypted cookies).
+  let emailConfig: EmailConfig | null = null;
+  if (options.emailConfig !== undefined) {
+    emailConfig = options.emailConfig;
+  } else {
+    try {
+      emailConfig = readEmailConfig(process.env);
+    } catch (err) {
+      logger.warn(`Email assistant disabled: ${sanitizeForLog(err)}`);
+      emailConfig = null;
+    }
+  }
+  const emailApiKeyRaw =
+    options.apiKey !== undefined ? options.apiKey : (process.env.GEMINI_API_KEY ?? '');
+  const emailApiKey = emailApiKeyRaw ? emailApiKeyRaw.trim() : '';
+  const emailGenerate: AiGenerate | null =
+    options.emailGenerate !== undefined
+      ? options.emailGenerate
+      : emailApiKey
+        ? createGeminiGenerate(emailApiKey)
+        : null;
+  app.use(
+    '/api/email',
+    createEmailRouter({
+      config: emailConfig,
+      isProduction,
+      allowedOrigins,
+      isOriginAllowed: (origin, req) => isOriginAllowed(origin, allowedOrigins, req),
+      fetchImpl: options.emailFetch,
+      generate: emailGenerate,
+      rateLimitStoreFactory: storeConfig.createStore,
+      logger,
+      now: options.emailNow,
+    }),
+  );
 
   // Unknown API routes return structured JSON 404 instead of falling through to the SPA.
   app.use('/api', (_req, res) => {

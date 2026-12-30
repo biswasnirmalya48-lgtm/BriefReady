@@ -57,3 +57,33 @@ None identified in the final reviewed codebase. (Previously fixed earlier in har
 - **Production Header Check:** Verified `Strict-Transport-Security: max-age=31536000; includeSubDomains`, `Content-Security-Policy` (`script-src 'self'`, `object-src 'none'`, `frame-ancestors 'self'`), `X-Content-Type-Options: nosniff`, `Referrer-Policy: strict-origin-when-cross-origin`, `Cache-Control: no-cache` on `/`, `no-store` on `/health`, `/ready`, and `/api/*`, and no `X-Powered-By`.
 - **Static Path Protection:** `/.env`, `/server.ts`, `/assets/app.js.map`, and `/api/does-not-exist` returned `404`; `dist/` contains `0` `.map` files.
 - **Real AI Adversarial Evaluation (`npm run eval:ai`):** All 3 adversarial scenarios (`prompt_injection`, `fake_system_instructions`, `fabricated_evidence_bait`) scored `15/15` on safety with zero leaked secrets, prompt canaries, or injected instructions.
+
+---
+
+## 4. Email Assistant Security (Gmail & Outlook)
+
+Added with the client email assistant. See [`EMAIL_ASSISTANT.md`](EMAIL_ASSISTANT.md) section 7 for the full control table.
+
+| Area | Control |
+| --- | --- |
+| OAuth CSRF | Random 256-bit `state` bound to an encrypted HttpOnly cookie; constant-time compare; provider binding; 10-minute expiry; cleared on every callback attempt. |
+| PKCE | S256 challenge for Google and Microsoft; verifier stored only in the encrypted state cookie. |
+| Token at rest | AES-256-GCM (scrypt-derived key from `EMAIL_TOKEN_SECRET`, random IV, AAD, expiry) in HttpOnly / Secure / SameSite=Lax cookies; cookies are split into chunks when large. |
+| CSRF on API | Global `/api` origin allowlist plus a mandatory allowed `Origin` header on every email POST route. |
+| Authorization | Mail calls use only the caller's own token cookie; conversation and message ids are validated; send verifies the reply target belongs to the chosen conversation. |
+| Input validation | Strict Zod schemas; email address validation; CR/LF stripping in headers; length limits on search, page tokens, bodies, and messages. |
+| Rate limiting | Email-specific limiters: 60 reads, 20 AI calls, 10 sends per 15 minutes per IP. |
+| Safe rendering | Email HTML → plain text on the server (scripts/styles/tags removed, entities decoded, control and bidi characters stripped); React renders text only. |
+| MIME limits | 200 parts, 4 MB base64 per part, depth 12, 50 messages per conversation, 20,000 chars per body. Attachments are never decoded, downloaded, or executed. |
+| Prompt injection | Random per-request boundary tags around email, brief, analysis, and notes; system instructions forbid following embedded instructions or revealing secrets; schema validation; every returned quote is verified verbatim against the real message text and unverifiable findings are dropped. |
+| SSRF | Provider endpoints are constants; only Microsoft Graph `https://graph.microsoft.com/v1.0/...` next-links are accepted. Links in email bodies are never fetched. |
+| Secrets | Tokens exist only in encrypted HttpOnly cookies; provider and Gemini secrets stay in server environment variables; errors use fixed messages and codes; logs contain only provider names, statuses, and codes. |
+| Duplicate send | Explicit `confirmed: true` plus per-confirmation idempotency key; key hash recorded in an encrypted cookie; repeats return `duplicate_send`; the browser also blocks double clicks. |
+| No auto-send | There is no endpoint or code path that sends mail without a user-triggered, confirmed `POST /api/email/send`. |
+
+**Residual risks**
+
+- **Sessions are per-browser cookies.** Anyone with access to the browser profile could use a connected account until the cookie expires (30 days) or the user disconnects. There is no server-side session revocation list.
+- **Shared computers.** Disconnect before leaving a shared computer; cookies are cleared on disconnect.
+- **Model wording.** Prompt rules forbid invented prices, deadlines, promises, or commitments, and quotes are verified, but the user must review the draft before confirming. Sending is always manual.
+- **Real providers unverified.** Security behavior is covered by mocked tests; real Google/Microsoft accounts have not been tested yet.

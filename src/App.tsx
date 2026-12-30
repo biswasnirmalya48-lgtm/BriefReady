@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import { AnimatePresence, MotionConfig, motion } from 'framer-motion';
 import { AnalyzingState } from './components/AnalyzingState';
 import { BriefWorkbench } from './components/BriefWorkbench';
+import { EmailAssistantView } from './components/EmailAssistantView';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import { HowItWorksView } from './components/HowItWorksView';
 import { RequestInputView } from './components/RequestInputView';
@@ -48,7 +49,14 @@ function sanitizeUiErrorMessage(raw: unknown, fallback: string): string {
 }
 
 export default function App() {
-  const [activeView, setActiveView] = useState<AppView>('workspace');
+  const [activeView, setActiveView] = useState<AppView>(() => {
+    // OAuth callbacks redirect back with ?email=connected or ?email=error.
+    if (typeof window !== 'undefined') {
+      const result = new URLSearchParams(window.location.search).get('email');
+      if (result === 'connected' || result === 'error') return 'email';
+    }
+    return 'workspace';
+  });
   const [requestText, setRequestText] = useState('');
   const [isAnalyzing, setIsAnalyzing] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -281,15 +289,17 @@ export default function App() {
   };
 
   const pageKey =
-    activeView === 'saved'
-      ? 'view-saved'
-      : activeView === 'how-it-works'
-        ? 'view-guide'
-        : isAnalyzing
-          ? 'view-analyzing'
-          : activeBrief
-            ? `view-brief-${activeBrief.id}`
-            : 'view-input';
+    activeView === 'email'
+      ? 'view-email'
+      : activeView === 'saved'
+        ? 'view-saved'
+        : activeView === 'how-it-works'
+          ? 'view-guide'
+          : isAnalyzing
+            ? 'view-analyzing'
+            : activeBrief
+              ? `view-brief-${activeBrief.id}`
+              : 'view-input';
 
   return (
     <MotionConfig reducedMotion="user">
@@ -331,6 +341,10 @@ export default function App() {
 
                 {activeView === 'how-it-works' && (
                   <HowItWorksView onStartBrief={() => handleNavigate('workspace')} />
+                )}
+
+                {activeView === 'email' && (
+                  <EmailAssistantView brief={activeBrief} onToast={showToast} />
                 )}
 
                 {activeView === 'workspace' && isAnalyzing && <AnalyzingState />}

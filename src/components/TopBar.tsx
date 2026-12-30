@@ -16,6 +16,7 @@ export function TopBar({ activeView, savedCount, onNavigate, onNewBrief }: TopBa
 
   const navItems: { id: AppView; label: string }[] = [
     { id: 'workspace', label: 'Workspace' },
+    { id: 'email', label: 'Email' },
     { id: 'saved', label: savedCount > 0 ? `Saved (${savedCount})` : 'Saved' },
     { id: 'how-it-works', label: 'Guide' },
   ];
