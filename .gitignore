@@ -9,6 +9,3 @@ coverage/
 .playwright-cli/
 e2e-artifacts/
 .vercel
-
-# Generated Vercel function bundle (built by scripts/build-api.mjs)
-api/
