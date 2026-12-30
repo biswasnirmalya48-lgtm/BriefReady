@@ -2,6 +2,7 @@ import { useState } from 'react';
 import { motion } from 'framer-motion';
 import { ArrowUpRight, Check, FilePlus2, Pencil, Trash2, X } from 'lucide-react';
 import { countByStatus } from '../lib/briefSchema';
+import { PosterEdgeMotion } from './PosterEdgeMotion';
 import type { ProjectBrief } from '../types/brief';
 
 interface SavedBriefsViewProps {
@@ -39,8 +40,9 @@ export function SavedBriefsView({
   };
 
   return (
-    <main className="min-h-[calc(100vh-4rem)] bg-poster-red px-4 py-12 sm:px-8 sm:py-16">
-      <div className="mx-auto max-w-[1000px]">
+    <main className="relative min-h-[calc(100vh-4rem)] bg-poster-red px-4 py-12 sm:px-10 sm:py-16 overflow-hidden">
+      <PosterEdgeMotion tone="red" />
+      <div className="relative z-10 mx-auto max-w-[1000px]">
         <motion.div
           initial={{ opacity: 0, y: 18 }}
           animate={{ opacity: 1, y: 0 }}

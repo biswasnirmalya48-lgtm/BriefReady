@@ -10,6 +10,7 @@ import type {
   WorkbenchTab,
 } from '../types/brief';
 import { DeliverablesTab } from './DeliverablesTab';
+import { PosterEdgeMotion } from './PosterEdgeMotion';
 import { QuestionsTab } from './QuestionsTab';
 import { RequirementsTab } from './RequirementsTab';
 
@@ -164,7 +165,9 @@ export function BriefWorkbench({
       </section>
 
       {/* Dramatic Vermilion Red Two-Pane Ticket Workbench */}
-      <div className="mx-auto max-w-[1280px] px-4 py-8 sm:px-8 sm:py-12">
+      <div className="relative overflow-hidden">
+        <PosterEdgeMotion tone="red" />
+        <div className="relative z-10 mx-auto max-w-[1280px] px-4 py-8 sm:px-10 sm:py-12">
         <div className="grid grid-cols-1 gap-7 lg:grid-cols-12 lg:items-start">
           {/* Left Pane: Source Request Card */}
           <motion.aside
@@ -367,6 +370,7 @@ export function BriefWorkbench({
               </AnimatePresence>
             </div>
           </motion.section>
+        </div>
         </div>
       </div>
 

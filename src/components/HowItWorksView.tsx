@@ -1,5 +1,6 @@
 import { motion } from 'framer-motion';
 import { ArrowRight } from 'lucide-react';
+import { PosterEdgeMotion } from './PosterEdgeMotion';
 
 const WORKFLOW_STEPS = [
   { num: '01', title: 'Input', desc: 'Paste any chat, email, or rough project note.' },
@@ -48,7 +49,9 @@ export function HowItWorksView({ onStartBrief }: HowItWorksViewProps) {
   return (
     <main className="overflow-x-clip">
       {/* Cream Poster Header */}
-      <section className="mx-auto max-w-[1120px] px-4 pt-12 pb-14 sm:px-8 sm:pt-16">
+      <section className="relative overflow-hidden">
+        <PosterEdgeMotion tone="cream" />
+        <div className="relative z-10 mx-auto max-w-[1120px] px-4 pt-12 pb-14 sm:px-10 sm:pt-16">
         <motion.div
           initial={{ opacity: 0, y: 20 }}
           animate={{ opacity: 1, y: 0 }}
@@ -85,11 +88,13 @@ export function HowItWorksView({ onStartBrief }: HowItWorksViewProps) {
             </motion.div>
           ))}
         </div>
+        </div>
       </section>
 
       {/* Bold Vermilion Red Ticket Section */}
-      <section className="bg-poster-red px-4 py-14 sm:px-8 sm:py-16">
-        <div className="mx-auto max-w-[1120px]">
+      <section className="relative overflow-hidden bg-poster-red px-4 py-14 sm:px-10 sm:py-16">
+        <PosterEdgeMotion tone="red" />
+        <div className="relative z-10 mx-auto max-w-[1120px]">
           <div className="grid grid-cols-1 gap-10 lg:grid-cols-12 lg:items-start">
             <div className="lg:col-span-5">
               <h2 className="font-poster text-[clamp(2.4rem,4.5vw,3.6rem)] leading-[0.94] uppercase text-cream">

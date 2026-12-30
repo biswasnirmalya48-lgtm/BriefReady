@@ -76,11 +76,15 @@ export default function App() {
     setIsAnalyzing(true);
     window.scrollTo({ top: 0, behavior: 'smooth' });
 
+    const controller = new AbortController();
+    const timeoutId = window.setTimeout(() => controller.abort(), 30000);
+
     try {
       const response = await fetch('/api/analyze', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ text: trimmed }),
+        signal: controller.signal,
       });
 
       const data = (await response.json().catch(() => ({}))) as {
@@ -98,9 +102,14 @@ export default function App() {
       const nextSaved = saveBriefToStorage(data.brief);
       setSavedBriefs(nextSaved);
       showToast('Brief ready and saved locally.');
-    } catch {
-      setError('Network error while contacting the analysis server. Please try again.');
+    } catch (err) {
+      if (err instanceof Error && err.name === 'AbortError') {
+        setError('Analysis took too long and timed out. Please try again.');
+      } else {
+        setError('Network error while contacting the analysis server. Please try again.');
+      }
     } finally {
+      window.clearTimeout(timeoutId);
       setIsAnalyzing(false);
     }
   };

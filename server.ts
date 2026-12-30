@@ -33,7 +33,10 @@ function createGeminiClient(): GoogleGenAI | null {
   }
   return new GoogleGenAI({
     apiKey: apiKey.trim(),
-    httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
+    httpOptions: {
+      headers: { 'User-Agent': 'aistudio-build' },
+      timeout: 25000,
+    },
   });
 }
 
@@ -47,7 +50,7 @@ async function analyzeWithRetry(
   for (let attempt = 1; attempt <= maxAttempts; attempt++) {
     try {
       const interaction = await ai.interactions.create({
-        model: 'gemini-helium',
+        model: 'gemini-3.5-flash-lite',
         system_instruction: SYSTEM_INSTRUCTION,
         input: `Analyze this pasted project request and return the structured JSON brief:\n\n"""\n${requestText}\n"""`,
         store: false,
@@ -57,7 +60,7 @@ async function analyzeWithRetry(
           schema: BRIEF_RESPONSE_JSON_SCHEMA,
         },
         generation_config: {
-          thinking_level: 'low',
+          thinking_level: 'minimal',
         },
       });
 
@@ -69,7 +72,7 @@ async function analyzeWithRetry(
     } catch (error) {
       lastError = error;
       if (attempt < maxAttempts) {
-        await new Promise((resolve) => setTimeout(resolve, 600 * attempt));
+        await new Promise((resolve) => setTimeout(resolve, 450 * attempt));
       }
     }
   }

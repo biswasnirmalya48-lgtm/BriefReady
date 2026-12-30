@@ -2,6 +2,7 @@ import { useRef } from 'react';
 import { motion, useScroll, useTransform } from 'framer-motion';
 import { ArrowDown, ArrowRight, FilePlus2 } from 'lucide-react';
 import { BriefPosterFolio, PosterTicker, RotatingBriefSeal } from './PosterArt';
+import { PosterEdgeMotion } from './PosterEdgeMotion';
 
 interface RequestInputViewProps {
   value: string;
@@ -66,8 +67,10 @@ export function RequestInputView({
       {/* POSTER 01 — Monumental Warm Cream Hero */}
       <section
         ref={heroRef}
-        className="relative mx-auto max-w-[1280px] px-4 pt-6 pb-10 sm:px-8 sm:pt-8 sm:pb-14"
+        className="relative overflow-hidden"
       >
+        <PosterEdgeMotion tone="cream" />
+        <div className="relative z-10 mx-auto max-w-[1280px] px-4 pt-6 pb-10 sm:px-10 sm:pt-8 sm:pb-14">
         {/* Monumental stacked poster headline + floating 4K emblem */}
         <div className="relative flex flex-col items-center justify-center py-2 sm:py-4">
           <motion.div
@@ -147,6 +150,7 @@ export function RequestInputView({
             <RotatingBriefSeal onClick={scrollToInput} />
           </motion.div>
         </div>
+        </div>
       </section>
 
       {/* Infinite Animated Marquee Strip */}
@@ -157,9 +161,10 @@ export function RequestInputView({
         ref={inputSectionRef}
         id="request-studio"
         aria-label="Project request analyzer"
-        className="bg-poster-red px-4 py-14 sm:px-8 sm:py-20"
+        className="relative overflow-hidden bg-poster-red px-4 py-14 sm:px-10 sm:py-20"
       >
-        <div className="mx-auto max-w-[1040px]">
+        <PosterEdgeMotion tone="red" />
+        <div className="relative z-10 mx-auto max-w-[1040px]">
           <motion.div
             initial={{ opacity: 0, y: 24 }}
             whileInView={{ opacity: 1, y: 0 }}
