@@ -5,11 +5,79 @@ on:
     branches: ['**']
   pull_request:
     branches: ['**']
+  schedule:
+    - cron: '0 6 * * 1'
 
 permissions:
   contents: read
 
 jobs:
+  audit:
+    name: Dependency Security Audit
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Set up Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.5
+
+      - name: Install dependencies (frozen lockfile)
+        run: bun install --frozen-lockfile
+
+      - name: Verify lockfile integrity (no HTTP tarballs, git/file deps, or SHA-1 hashes)
+        run: |
+          node -e '
+          const fs = require("fs");
+          const lines = fs.readFileSync("bun.lock", "utf8").split("\n");
+          const issues = [];
+          const httpRefs = lines.filter((l) => /"http:\/\//.test(l));
+          const gitRefs = lines.filter((l) => /"(git\+|github:|gitlab:|bitbucket:|file:)/.test(l));
+          const sha1Refs = lines.filter((l) => l.includes("sha1-"));
+          if (httpRefs.length) issues.push(`Found ${httpRefs.length} insecure http:// tarball URL(s)`);
+          if (gitRefs.length) issues.push(`Found ${gitRefs.length} unpinned git/file dependency reference(s)`);
+          if (sha1Refs.length) issues.push(`Found ${sha1Refs.length} weak sha1 integrity hash(es)`);
+          if (issues.length) {
+            console.error("Lockfile integrity check failed:\n" + issues.join("\n"));
+            process.exit(1);
+          }
+          const hashed = lines.filter((l) => l.includes("sha512-")).length;
+          console.log(`Lockfile integrity OK (${hashed} SHA-512 hashed entries, 0 http/git/file/sha1 issues).`);
+          '
+
+      - name: Save full dependency audit JSON report
+        if: always()
+        continue-on-error: true
+        run: bun audit --json > dependency-audit.json
+
+      - name: Print full advisory report (low+ visibility, non-blocking)
+        continue-on-error: true
+        run: npm run audit:report
+
+      - name: Enforce production dependency audit (fail on moderate, high, critical)
+        run: npm run audit:prod
+
+      - name: Enforce full dependency audit (fail on high, critical)
+        run: npm run audit
+
+      - name: Upload dependency audit report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: briefready-dependency-audit
+          path: dependency-audit.json
+          if-no-files-found: ignore
+          retention-days: 7
+
   verify:
     name: Typecheck, Test, and Build
     runs-on: ubuntu-latest
@@ -44,7 +112,7 @@ jobs:
   e2e:
     name: End-to-End Browser Tests
     runs-on: ubuntu-latest
-    needs: verify
+    needs: [verify, audit]
     timeout-minutes: 20
 
     steps:
